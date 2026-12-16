@@ -247,16 +247,9 @@ class StudentClassController extends Controller
     /**
      * Retrieve class-level CBT status and platform fee breakdown.
      */
-    public function cbtSettings(Request $request)
+    private function resolveCbtRates(int $schoolId): array
     {
-        $user = $request->user();
-        $this->ensureCanManageCbtSettings($user);
-        $schoolId = (int) $user->school_id;
-
-        $cbtAccess = app(\App\Services\CbtAccessService::class);
         $policyService = app(\App\Services\SchoolFeeAccessPolicyService::class);
-
-        $isFullCbt = $cbtAccess->hasFullCbtPackage($schoolId);
         $policy = $policyService->policyForSchool($schoolId);
 
         $cbtRate = (float) ($policy['standard_cbt_tier_price'] ?? ($policy['platform_fee_amount'] ?? 1000.00));
@@ -265,6 +258,19 @@ class StudentClassController extends Controller
             $basicRate = 500.00;
         }
 
+        return [$policy, $cbtRate, $basicRate];
+    }
+
+    public function cbtSettings(Request $request)
+    {
+        $user = $request->user();
+        $this->ensureCanManageCbtSettings($user);
+        $schoolId = (int) $user->school_id;
+
+        $cbtAccess = app(\App\Services\CbtAccessService::class);
+        $isFullCbt = $cbtAccess->hasFullCbtPackage($schoolId);
+        [$policy, $cbtRate, $basicRate] = $this->resolveCbtRates($schoolId);
+
         $disabledClassIds = array_map('intval', (array) ($policy['cbt_disabled_class_ids'] ?? []));
 
         $classes = StudentClass::where('school_id', $schoolId)
@@ -272,8 +278,8 @@ class StudentClassController extends Controller
             ->with('section:id,name')
             ->withCount(['students' => function ($q) use ($schoolId) {
                 $q->where('school_id', $schoolId)
-                  ->where('role', 'Student')
-                  ->where('student_status', 'active');
+                  ->whereRaw('LOWER(role) = ?', ['student'])
+                  ->where('status', 1);
             }])
             ->orderBy('name', 'asc')
             ->get();
@@ -421,13 +427,15 @@ class StudentClassController extends Controller
         $policy['cbt_disabled_class_ids'] = array_values(array_unique($disabledIds));
         $school->forceFill(['fee_access_policy' => $policy])->save();
 
+        [, $cbtRate, $basicRate] = $this->resolveCbtRates($schoolId);
+
         return response()->json([
             'message' => $enabled
                 ? "CBT enabled for {$class->name}. Students will be charged at the Full CBT Package rate."
-                : "CBT disabled for {$class->name}. Students will automatically be charged at the Basic Plan rate of ₦500.",
+                : "CBT disabled for {$class->name}. Students will automatically be charged at the Basic Plan rate of ₦" . number_format($basicRate, 0) . '.',
             'class_id' => $class->id,
             'cbt_enabled' => $enabled,
-            'platform_fee_per_student' => $enabled ? 1000 : 500,
+            'platform_fee_per_student' => $enabled ? $cbtRate : $basicRate,
         ]);
     }
 }

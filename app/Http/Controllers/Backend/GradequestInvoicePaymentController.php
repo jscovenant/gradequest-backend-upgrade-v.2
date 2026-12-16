@@ -291,7 +291,11 @@ class GradequestInvoicePaymentController extends Controller
             return;
         }
 
-        abort_unless((int) $user->school_id === (int) $invoice->school_id, 403, 'This invoice does not belong to your school.');
+        abort_unless(
+            $user && (int) $user->school_id === (int) $invoice->school_id && $user->isBillingProprietor(),
+            403,
+            'Only the School Proprietor or Admin can manage or pay this school invoice.'
+        );
     }
 
     private function isPlatformUser($user): bool

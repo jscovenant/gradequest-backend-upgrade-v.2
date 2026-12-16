@@ -8,6 +8,7 @@ use App\Jobs\ScanBatchResultAnomaliesJob;
 use App\Jobs\UpdateResultSubmissionMonitorJob;
 use App\Models\ResultBatch;
 use App\Models\ResultTemplateSetting;
+use App\Models\User;
 use App\Services\SchoolBillingService;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
@@ -460,6 +461,8 @@ class ResultExcelImportService
             ->where('level_id', (int) $batch->class_id)
             ->whereRaw('LOWER(role) = ?', ['student'])
             ->select('id', 'reg_no', 'firstname', 'surname', 'department_id', 'section_id');
+
+        User::applyActiveStudentFilter($query, '');
 
         if ($departmentId) {
             $query->where('department_id', $departmentId);

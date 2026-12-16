@@ -18,6 +18,7 @@ $NginxConf = Join-Path $NginxDir "conf\nginx.conf"
 
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+Get-ChildItem $RunDir -Filter "*.pid" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 function Stop-ListenerOnPort($Port) {
     $lines = netstat -ano | Select-String ":$Port\s+.*LISTENING"
@@ -28,12 +29,40 @@ function Stop-ListenerOnPort($Port) {
     }
 }
 
-Stop-ListenerOnPort 8088
-Stop-ListenerOnPort 9123
-Stop-ListenerOnPort 3307
-
 $NormalizedInstallDir = ($InstallDir -replace "\\", "/")
 $NormalizedNginxDir = ($NginxDir -replace "\\", "/")
+
+if ((Test-Path $Nginx) -and (Test-Path (Join-Path $RunDir "nginx.pid"))) {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $Nginx -p $NormalizedNginxDir -c "conf\nginx.conf" -s stop 2>$null | Out-Null
+    $ErrorActionPreference = $prevPref
+    Start-Sleep -Milliseconds 300
+}
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Where-Object {
+        $_.ExecutablePath -and
+        $_.ExecutablePath.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) -and
+        ($_.Name -in @("nginx.exe", "php-cgi.exe", "mysqld.exe"))
+    } |
+    ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+
+$PhpPorts = 9123..9130
+Stop-ListenerOnPort 8088
+foreach ($PhpPort in $PhpPorts) {
+    Stop-ListenerOnPort $PhpPort
+}
+Stop-ListenerOnPort 3307
+
+try {
+    $fwExists = netsh advfirewall firewall show rule name="GradeQuest Offline CBT 8088" 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not ($fwExists -match "GradeQuest Offline CBT 8088")) {
+        netsh advfirewall firewall add rule name="GradeQuest Offline CBT 8088" dir=in action=allow protocol=TCP localport=8088 profile=any 2>$null | Out-Null
+    }
+} catch {}
+
 (Get-Content $NginxConfTemplate) `
     -replace "__INSTALL_DIR__", $NormalizedInstallDir `
     -replace "__NGINX_DIR__", $NormalizedNginxDir |
@@ -65,18 +94,22 @@ for ($d = 0; $d -lt 15; $d++) {
     }
 }
 
-Write-Host "Starting PHP FastCGI runtime..."
+Write-Host "Starting PHP FastCGI worker pool ($($PhpPorts.Count) workers)..."
 $env:PHP_FCGI_MAX_REQUESTS = "0"
-$PhpProcess = Start-Process -FilePath $PhpCgi -ArgumentList @(
-    "-b",
-    "127.0.0.1:9123",
-    "-c",
-    (Join-Path $InstallDir "runtime\php")
-) -WorkingDirectory $BackendDir -PassThru -WindowStyle Hidden
-$PhpProcess.Id | Set-Content (Join-Path $RunDir "php-cgi.pid")
+$PhpPids = @()
+foreach ($PhpPort in $PhpPorts) {
+    $PhpProcess = Start-Process -FilePath $PhpCgi -ArgumentList @(
+        "-b",
+        "127.0.0.1:$PhpPort",
+        "-c",
+        (Join-Path $InstallDir "runtime\php\php.ini")
+    ) -WorkingDirectory $BackendDir -PassThru -WindowStyle Hidden
+    $PhpPids += $PhpProcess.Id
+}
+$PhpPids | Set-Content (Join-Path $RunDir "php-cgi.pid")
 
-for ($p = 0; $p -lt 10; $p++) {
-    Start-Sleep -Milliseconds 400
+for ($p = 0; $p -lt 15; $p++) {
+    Start-Sleep -Milliseconds 300
     $listening = netstat -ano | Select-String ":9123\s+.*LISTENING"
     if ($listening) {
         break

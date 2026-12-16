@@ -26,7 +26,7 @@ class SchoolFeeAccessPolicyService
         'bank_charge_amount' => 200.0,
         'platform_fee_bearer' => 'school',
         'active_edition_tier' => 'standard_cbt',
-        'active_payment_gateway' => 'wema_alat',
+        'active_payment_gateway' => 'monnify',
         'full_payment_discount_enabled' => false,
         'full_payment_discount_type' => 'percentage',
         'full_payment_discount_value' => 0.0,
@@ -76,7 +76,9 @@ class SchoolFeeAccessPolicyService
         $defaultBankCharge = (float) ($globalPolicy->default_bank_charge_amount ?? 200.00);
 
         $policy = array_merge($current, [
-            'enabled' => array_key_exists('enabled', $data) ? (bool) $data['enabled'] : ($current['enabled'] ?? false),
+            'enabled' => array_key_exists('enabled', $data)
+                ? (bool) $data['enabled']
+                : (($current['enabled'] ?? false) || ! empty($data['result_access_enabled']) || ! empty($data['cbt_access_enabled']) || ! empty($data['installment_enabled'])),
             'result_access_enabled' => array_key_exists('result_access_enabled', $data) ? (bool) $data['result_access_enabled'] : ($current['result_access_enabled'] ?? true),
             'result_min_payment_percent' => max(0, min(100, (float) ($data['result_min_payment_percent'] ?? ($current['result_min_payment_percent'] ?? 100)))),
             'result_scope' => in_array(($data['result_scope'] ?? ''), ['selected_period', 'all_outstanding'], true)
@@ -178,13 +180,34 @@ class SchoolFeeAccessPolicyService
             $minPercent = 40;
         } elseif ($type === 'full_only') {
             $minPercent = 100;
+        } elseif ($type === 'two_installments_70_30') {
+            $minPercent = 70;
         }
 
-        $minInitialAmount = round(($minPercent / 100) * $totalTermAmount, 2);
-        $initialTarget = max(0, $minInitialAmount - $totalPaid);
-        $minPayableNow = min($balance, $initialTarget > 0 ? $initialTarget : 100);
+        $effectiveBase = $totalTermAmount > 0 ? $totalTermAmount : ($totalPaid + $balance);
+        $minInitialAmount = round(($minPercent / 100) * $effectiveBase, 2);
+        $secondStageTarget = $type === 'three_installments_40_30_30'
+            ? round(0.70 * $effectiveBase, 2)
+            : round($effectiveBase, 2);
 
-        $fullDiscount = $this->calculateFullPaymentDiscount($schoolId, $totalTermAmount, $totalPaid, $balance);
+        if (! $enabled) {
+            $minPayableNow = $balance > 0 ? round(min($balance, 100), 2) : 0.0;
+        } elseif ($balance <= 0) {
+            $minPayableNow = 0.0;
+        } elseif ($type === 'full_only' || $minPercent >= 100) {
+            $minPayableNow = round($balance, 2);
+        } elseif ($totalPaid + 0.01 < $minInitialAmount) {
+            // Stage 1: enforce minimum initial installment threshold
+            $minPayableNow = round(min($balance, max(0.0, $minInitialAmount - $totalPaid)), 2);
+        } elseif ($type === 'three_installments_40_30_30' && ($totalPaid + 0.01 < $secondStageTarget)) {
+            // Stage 2 of 40/30/30: enforce reaching 70% cumulative paid
+            $minPayableNow = round(min($balance, max(0.0, $secondStageTarget - $totalPaid)), 2);
+        } else {
+            // Final stage (2nd of 70/30, 50/50, custom, or 3rd of 40/30/30): require remaining balance
+            $minPayableNow = round($balance, 2);
+        }
+
+        $fullDiscount = $this->calculateFullPaymentDiscount($schoolId, $effectiveBase, $totalPaid, $balance);
 
         $presets = [];
         if ($balance > 0) {
@@ -197,26 +220,41 @@ class SchoolFeeAccessPolicyService
                 'discount_applied' => $fullDiscount['enabled'],
             ];
 
-            if ($enabled && $totalPaid < $minInitialAmount && $balance > $minInitialAmount) {
-                $presets[] = [
-                    'label' => "1st Installment ({$minPercent}%)",
-                    'percent' => $minPercent,
-                    'amount' => round($minInitialAmount - $totalPaid, 2),
-                    'original_amount' => round($minInitialAmount - $totalPaid, 2),
-                    'discount_amount' => 0,
-                    'discount_applied' => false,
-                ];
-            }
-
-            if ($enabled && $type === 'two_installments_70_30' && $totalPaid >= $minInitialAmount) {
-                $presets[] = [
-                    'label' => '2nd Installment (30% Balance)',
-                    'percent' => 30,
-                    'amount' => round($balance, 2),
-                    'original_amount' => round($balance, 2),
-                    'discount_amount' => 0,
-                    'discount_applied' => false,
-                ];
+            if ($enabled && $type !== 'full_only' && $minPercent < 100) {
+                if ($totalPaid + 0.01 < $minInitialAmount && $balance > ($minPayableNow + 0.01)) {
+                    $presets[] = [
+                        'label' => "1st Installment ({$minPercent}%)",
+                        'percent' => $minPercent,
+                        'amount' => $minPayableNow,
+                        'original_amount' => $minPayableNow,
+                        'discount_amount' => 0,
+                        'discount_applied' => false,
+                    ];
+                } elseif ($type === 'three_installments_40_30_30' && ($totalPaid + 0.01 < $secondStageTarget) && $balance > ($minPayableNow + 0.01)) {
+                    $presets[] = [
+                        'label' => '2nd Installment (30%)',
+                        'percent' => 30,
+                        'amount' => $minPayableNow,
+                        'original_amount' => $minPayableNow,
+                        'discount_amount' => 0,
+                        'discount_applied' => false,
+                    ];
+                } elseif ($totalPaid + 0.01 >= $minInitialAmount) {
+                    $remPercent = $type === 'three_installments_40_30_30'
+                        ? 30
+                        : ($type === 'two_installments_50_50' ? 50 : max(0, 100 - $minPercent));
+                    $stepLabel = $type === 'three_installments_40_30_30'
+                        ? "3rd Installment ({$remPercent}% Balance)"
+                        : "2nd Installment ({$remPercent}% Balance)";
+                    $presets[] = [
+                        'label' => $stepLabel,
+                        'percent' => $remPercent,
+                        'amount' => round($balance, 2),
+                        'original_amount' => round($balance, 2),
+                        'discount_amount' => 0,
+                        'discount_applied' => false,
+                    ];
+                }
             }
         }
 
@@ -228,23 +266,138 @@ class SchoolFeeAccessPolicyService
             'min_payable_now' => $minPayableNow,
             'presets' => $presets,
             'full_payment_discount' => $fullDiscount,
-            'message' => str_replace([':percent', ':amount'], [(string) $minPercent, number_format($minInitialAmount, 2)], (string) ($policy['installment_message'] ?? '')),
+            'message' => str_replace([':percent', ':amount'], [(string) $minPercent, number_format($minPayableNow > 0 ? $minPayableNow : $minInitialAmount, 2)], (string) ($policy['installment_message'] ?? '')),
+        ];
+    }
+
+    /**
+     * Validate an incoming payment amount against the school's active installment policy.
+     * Returns null when valid, or a structured 422 payload when rejected.
+     */
+    public function assertInstallmentPaymentAllowed(
+        int $schoolId,
+        float $totalTermAmount,
+        float $totalPaid,
+        float $balance,
+        float $incomingAmount,
+        bool $allowFullDiscount = true
+    ): ?array {
+        $plan = $this->calculateInstallmentPlan($schoolId, $totalTermAmount, $totalPaid, $balance);
+
+        if (empty($plan['enabled']) || $balance <= 0) {
+            return null;
+        }
+
+        $fullDiscount = $plan['full_payment_discount'] ?? [];
+        if (
+            $allowFullDiscount
+            && ! empty($fullDiscount['enabled'])
+            && abs($incomingAmount - (float) ($fullDiscount['discounted_payable_amount'] ?? -1)) < 0.01
+        ) {
+            return null;
+        }
+
+        $minRequired = (float) ($plan['min_payable_now'] ?? 0);
+        if ($plan['installment_type'] === 'full_only' && $incomingAmount < ($balance - 0.01)) {
+            return [
+                'message' => 'This school requires Full Payment (100%). Partial or installment payments are not permitted under the active policy.',
+                'min_payable_now' => round($balance, 2),
+                'installment_plan' => $plan,
+            ];
+        }
+
+        if ($incomingAmount < ($minRequired - 0.01)) {
+            $msg = $plan['message'] ?: ('Minimum installment payment required is ₦' . number_format($minRequired, 2));
+            return [
+                'message' => $msg,
+                'min_payable_now' => $minRequired,
+                'installment_plan' => $plan,
+            ];
+        }
+
+        return null;
+    }
+
+    /**
+     * Aggregate all student fee records (both paid and unpaid) for a single target term
+     * so multi-item partial/full payments calculate accurate installment percentages.
+     */
+    public function studentTermFeeAggregates(int $schoolId, int $studentId, ?int $sessionId = null, ?int $termId = null): array
+    {
+        if (! $sessionId || ! $termId) {
+            [$currentSession, $currentTerm] = app(SchoolBillingService::class)->currentPeriod($schoolId);
+            $hasCurrentOutstanding = $currentSession && $currentTerm && DB::table('student_fees')
+                ->where('school_id', $schoolId)
+                ->where('student_id', $studentId)
+                ->where('session_id', $currentSession->id)
+                ->where('term_id', $currentTerm->id)
+                ->where('balance', '>', 0)
+                ->exists();
+
+            if ($hasCurrentOutstanding) {
+                $sessionId = $sessionId ?: (int) $currentSession->id;
+                $termId = $termId ?: (int) $currentTerm->id;
+            } else {
+                $firstUnpaid = DB::table('student_fees')
+                    ->where('school_id', $schoolId)
+                    ->where('student_id', $studentId)
+                    ->where('balance', '>', 0)
+                    ->orderBy('session_id')
+                    ->orderBy('term_id')
+                    ->orderBy('id')
+                    ->first(['session_id', 'term_id']);
+
+                if ($firstUnpaid) {
+                    $sessionId = $sessionId ?: (int) $firstUnpaid->session_id;
+                    $termId = $termId ?: (int) $firstUnpaid->term_id;
+                } elseif ($currentSession && $currentTerm) {
+                    $sessionId = $sessionId ?: (int) $currentSession->id;
+                    $termId = $termId ?: (int) $currentTerm->id;
+                }
+            }
+        }
+
+        $query = DB::table('student_fees')
+            ->where('school_id', $schoolId)
+            ->where('student_id', $studentId);
+
+        if ($sessionId) {
+            $query->where('session_id', $sessionId);
+        }
+        if ($termId) {
+            $query->where('term_id', $termId);
+        }
+
+        $fees = $query->get(['total_amount', 'gross_amount', 'discount_amount', 'discount_status', 'amount_paid', 'balance']);
+        $netTotal = (float) $fees->sum(function ($f) {
+            $gross = (float) ($f->gross_amount ?: $f->total_amount);
+            $discount = ($f->discount_status ?? null) === 'approved' ? (float) ($f->discount_amount ?? 0) : 0.0;
+            $fallback = (float) ($f->total_amount ?? 0);
+            return ($f->discount_status ?? null) === 'approved' ? max(0.0, $gross - $discount) : $fallback;
+        });
+
+        return [
+            'session_id' => $sessionId,
+            'term_id' => $termId,
+            'total_amount' => round($netTotal, 2),
+            'amount_paid' => round((float) $fees->sum('amount_paid'), 2),
+            'balance' => round((float) $fees->sum('balance'), 2),
         ];
     }
 
     public function resultAccessStatus(int $schoolId, int $studentId, string $session, string $term): array
     {
         $policy = $this->policyForSchool($schoolId);
-        $summary = $this->feeSummary($schoolId, $studentId, $session, $term, (string) $policy['result_scope']);
+        $summary = $this->feeSummary($schoolId, $studentId, $session, $term, (string) ($policy['result_scope'] ?? 'selected_period'));
 
         $requiredPercent = (float) ($policy['result_min_payment_percent'] ?? 100);
-        $allowed = ! ($policy['enabled'] ?? false)
-            || ! ($policy['result_access_enabled'] ?? true)
-            || $summary['total_amount'] <= 0
-            || $summary['payment_percent'] >= $requiredPercent;
+        // Student Result & Report Card Gate is governed directly by its own switch (`result_access_enabled`).
+        $gatekeeperActive = (bool) ($policy['result_access_enabled'] ?? true);
+        $allowed = ! $gatekeeperActive || $this->meetsFeeThreshold($summary, $requiredPercent);
 
         return [
             'allowed' => $allowed,
+            'gatekeeper_active' => $gatekeeperActive,
             'message' => $allowed ? null : (string) $policy['message'],
             'required_percent' => $requiredPercent,
             'policy' => $policy,
@@ -254,8 +407,21 @@ class SchoolFeeAccessPolicyService
 
     public function assertResultAccess(User $viewer, int $schoolId, int $studentId, string $session, string $term): ?array
     {
-        $role = strtolower((string) $viewer->role);
-        if (! in_array($role, ['student', 'parent'], true)) {
+        $role = User::normalizeRole((string) $viewer->role);
+        if (in_array($role, [
+            'super_admin',
+            'platform_staff',
+            'proprietor',
+            'principal',
+            'operator',
+            'bursar',
+            'teacher',
+            'class_teacher',
+            'subject_teacher',
+            'staff',
+            'school_admin',
+            'admin',
+        ], true)) {
             return null;
         }
 
@@ -268,21 +434,41 @@ class SchoolFeeAccessPolicyService
     {
         $policy = $this->policyForSchool($schoolId);
         $scope = (string) ($policy['cbt_scope'] ?? 'selected_period');
+        $gatekeeperActive = (bool) ($policy['cbt_access_enabled'] ?? false);
+
+        if ($gatekeeperActive && $scope !== 'all_outstanding' && (! $sessionId || ! $termId)) {
+            [$currentSession, $currentTerm] = app(SchoolBillingService::class)->currentPeriod($schoolId);
+            $sessionId = $sessionId ?: ($currentSession ? (int) $currentSession->id : null);
+            $termId = $termId ?: ($currentTerm ? (int) $currentTerm->id : null);
+        }
+
         $summary = $this->feeSummaryByIds($schoolId, $studentId, $sessionId, $termId, $scope);
 
         $requiredPercent = (float) ($policy['cbt_min_payment_percent'] ?? 100);
-        $allowed = ! ($policy['enabled'] ?? false)
-            || ! ($policy['cbt_access_enabled'] ?? false)
-            || $summary['total_amount'] <= 0
-            || $summary['payment_percent'] >= $requiredPercent;
+        // CBT Exam Room Gatekeeper is governed directly by its active/inactive switch (`cbt_access_enabled`).
+        $allowed = ! $gatekeeperActive || $this->meetsFeeThreshold($summary, $requiredPercent);
 
         return [
             'allowed' => $allowed,
+            'gatekeeper_active' => $gatekeeperActive,
             'message' => $allowed ? null : (string) ($policy['cbt_message'] ?? self::DEFAULT_POLICY['cbt_message']),
             'required_percent' => $requiredPercent,
             'policy' => $policy,
             'summary' => $summary,
         ];
+    }
+
+    /**
+     * Evaluate whether a student's fee summary satisfies the required settlement threshold.
+     */
+    private function meetsFeeThreshold(array $summary, float $requiredPercent): bool
+    {
+        if ((float) ($summary['total_amount'] ?? 0) <= 0 || (float) ($summary['balance'] ?? 0) <= 0.01) {
+            return true;
+        }
+
+        return $requiredPercent < 100
+            && (float) ($summary['payment_percent'] ?? 0) >= $requiredPercent;
     }
 
     public function assertCbtAccess(int $schoolId, int $studentId, ?int $sessionId, ?int $termId): ?array
@@ -301,25 +487,22 @@ class SchoolFeeAccessPolicyService
             ->where('sf.student_id', $studentId);
 
         if ($scope !== 'all_outstanding') {
-            $query->where('s.name', $session)->where('t.name', $term);
+            $normalizedSession = strtolower(trim($session));
+            $normalizedTerm = strtolower(trim($term));
+            $query->whereRaw('LOWER(TRIM(s.name)) = ?', [$normalizedSession])
+                  ->whereRaw('LOWER(TRIM(t.name)) = ?', [$normalizedTerm]);
         }
 
-        $row = $query->selectRaw('COALESCE(SUM(sf.total_amount),0) as total_amount, COALESCE(SUM(sf.amount_paid),0) as amount_paid, COALESCE(SUM(sf.balance),0) as balance')
-            ->first();
-
-        $total = round((float) ($row->total_amount ?? 0), 2);
-        $paid = round((float) ($row->amount_paid ?? 0), 2);
-        $balance = round(max(0, (float) ($row->balance ?? ($total - $paid))), 2);
-        $percent = $total > 0 ? round(min(100, ($paid / $total) * 100), 2) : 100.0;
+        $summary = $this->summarizeStudentFeeQuery($query);
 
         return [
             'scope' => $scope,
             'session' => $session,
             'term' => $term,
-            'total_amount' => $total,
-            'amount_paid' => $paid,
-            'balance' => $balance,
-            'payment_percent' => $percent,
+            'total_amount' => $summary['total_amount'],
+            'amount_paid' => $summary['amount_paid'],
+            'balance' => $summary['balance'],
+            'payment_percent' => $summary['payment_percent'],
         ];
     }
 
@@ -339,18 +522,43 @@ class SchoolFeeAccessPolicyService
             }
         }
 
-        $row = $query->selectRaw('COALESCE(SUM(sf.total_amount),0) as total_amount, COALESCE(SUM(sf.amount_paid),0) as amount_paid, COALESCE(SUM(sf.balance),0) as balance')
-            ->first();
-
-        $total = round((float) ($row->total_amount ?? 0), 2);
-        $paid = round((float) ($row->amount_paid ?? 0), 2);
-        $balance = round(max(0, (float) ($row->balance ?? ($total - $paid))), 2);
-        $percent = $total > 0 ? round(min(100, ($paid / $total) * 100), 2) : 100.0;
+        $summary = $this->summarizeStudentFeeQuery($query);
 
         return [
             'scope' => $scope,
             'session_id' => $sessionId,
             'term_id' => $termId,
+            'total_amount' => $summary['total_amount'],
+            'amount_paid' => $summary['amount_paid'],
+            'balance' => $summary['balance'],
+            'payment_percent' => $summary['payment_percent'],
+        ];
+    }
+
+    /**
+     * Aggregate net fees, amount paid, balance, and settlement percentage from a student_fees query.
+     */
+    private function summarizeStudentFeeQuery($query): array
+    {
+        $fees = $query->get(['sf.total_amount', 'sf.gross_amount', 'sf.discount_amount', 'sf.discount_status', 'sf.amount_paid', 'sf.balance', 'sf.status']);
+
+        $total = round((float) $fees->sum(function ($f) {
+            $gross = (float) ($f->gross_amount ?: $f->total_amount);
+            $discount = ($f->discount_status ?? null) === 'approved' ? (float) ($f->discount_amount ?? 0) : 0.0;
+            $fallback = (float) ($f->total_amount ?? 0);
+
+            return ($f->discount_status ?? null) === 'approved' ? max(0.0, $gross - $discount) : $fallback;
+        }), 2);
+        $paid = round((float) $fees->sum('amount_paid'), 2);
+        $balance = round(max(0, (float) $fees->sum(function ($f) {
+            if (strtolower((string) ($f->status ?? '')) === 'paid') {
+                return 0.0;
+            }
+            return (float) ($f->balance ?? 0);
+        })), 2);
+        $percent = ($total > 0 && $balance > 0.01) ? round(min(100, ($paid / $total) * 100), 2) : 100.0;
+
+        return [
             'total_amount' => $total,
             'amount_paid' => $paid,
             'balance' => $balance,

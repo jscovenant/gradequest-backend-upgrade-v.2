@@ -646,6 +646,44 @@ if (strtolower((string) $request->input('role')) === 'student') {
     $user->save();
     $user->assignRole($request->role);
 
+    // Save Affective ratings if provided
+    if ($request->filled('affective') || $request->has('affective')) {
+        $affectiveList = is_array($request->affective) ? $request->affective : json_decode((string) $request->affective, true);
+        if (is_array($affectiveList)) {
+            foreach ($affectiveList as $item) {
+                if (!empty($item['id']) && isset($item['rate'])) {
+                    UserHasAffectiveDomain::updateOrCreate(
+                        [
+                            'user_id' => $user->id,
+                            'school_id' => $auth->school_id,
+                            'affective_id' => (int) $item['id'],
+                        ],
+                        ['rate' => (int) $item['rate']]
+                    );
+                }
+            }
+        }
+    }
+
+    // Save Psychomotor ratings if provided
+    if ($request->filled('psychomotor') || $request->has('psychomotor')) {
+        $psychomotorList = is_array($request->psychomotor) ? $request->psychomotor : json_decode((string) $request->psychomotor, true);
+        if (is_array($psychomotorList)) {
+            foreach ($psychomotorList as $item) {
+                if (!empty($item['id']) && isset($item['rate'])) {
+                    UserHasPsychomotorDomain::updateOrCreate(
+                        [
+                            'user_id' => $user->id,
+                            'school_id' => $auth->school_id,
+                            'psychomotor_id' => (int) $item['id'],
+                        ],
+                        ['rate' => (int) $item['rate']]
+                    );
+                }
+            }
+        }
+    }
+
     return response()->json([
         'message' => 'Student registered successfully',
         'reg_no'  => $user->reg_no,
@@ -676,6 +714,17 @@ if (strtolower((string) $request->input('role')) === 'student') {
             }
         }
     
+        $affectiveDomains = AffectiveDomain::all();
+        $psychomotorDomains = PsychomotorDomain::all();
+
+        $affectiveRatings = UserHasAffectiveDomain::where('user_id', $student->id)
+            ->where('school_id', $auth->school_id)
+            ->pluck('rate', 'affective_id');
+
+        $psychomotorRatings = UserHasPsychomotorDomain::where('user_id', $student->id)
+            ->where('school_id', $auth->school_id)
+            ->pluck('rate', 'psychomotor_id');
+
         return response()->json([
             'id' => $student->id,
             'firstname' => $student->firstname,
@@ -691,7 +740,11 @@ if (strtolower((string) $request->input('role')) === 'student') {
             'department_id' => $student->department_id,
             'photo' => $student->photo,
             'username' => $student->username,
-            'reg_no' => $student->reg_no, 
+            'reg_no' => $student->reg_no,
+            'affective_domains' => $affectiveDomains,
+            'psychomotor_domains' => $psychomotorDomains,
+            'affective_ratings' => $affectiveRatings,
+            'psychomotor_ratings' => $psychomotorRatings,
         ]);
     }
     
@@ -778,6 +831,44 @@ if (strtolower((string) $request->input('role')) === 'student') {
         }
     
         $student->save();
+
+        // Save Affective ratings if provided
+        if ($request->filled('affective') || $request->has('affective')) {
+            $affectiveList = is_array($request->affective) ? $request->affective : json_decode((string) $request->affective, true);
+            if (is_array($affectiveList)) {
+                foreach ($affectiveList as $item) {
+                    if (!empty($item['id']) && isset($item['rate'])) {
+                        UserHasAffectiveDomain::updateOrCreate(
+                            [
+                                'user_id' => $student->id,
+                                'school_id' => $auth->school_id,
+                                'affective_id' => (int) $item['id'],
+                            ],
+                            ['rate' => (int) $item['rate']]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Save Psychomotor ratings if provided
+        if ($request->filled('psychomotor') || $request->has('psychomotor')) {
+            $psychomotorList = is_array($request->psychomotor) ? $request->psychomotor : json_decode((string) $request->psychomotor, true);
+            if (is_array($psychomotorList)) {
+                foreach ($psychomotorList as $item) {
+                    if (!empty($item['id']) && isset($item['rate'])) {
+                        UserHasPsychomotorDomain::updateOrCreate(
+                            [
+                                'user_id' => $student->id,
+                                'school_id' => $auth->school_id,
+                                'psychomotor_id' => (int) $item['id'],
+                            ],
+                            ['rate' => (int) $item['rate']]
+                        );
+                    }
+                }
+            }
+        }
     
         return response()->json([
             'message' => 'Student record updated successfully',
@@ -1569,5 +1660,52 @@ public function bulkUpdateStudentLifecycleStatus(Request $request)
             'student' => $student->fresh(['level.section', 'department']),
         ]);
     }
-}
 
+    /**
+     * Bulk assignment/update of multiple students to a senior department stream
+     */
+    public function bulkAssignDepartment(Request $request): JsonResponse
+    {
+        $user = Auth::user();
+        $schoolId = (int) $user->school_id;
+
+        $request->validate([
+            'student_ids'   => 'required|array|min:1',
+            'student_ids.*' => 'integer',
+            'department_id' => 'required|integer',
+        ]);
+
+        $dept = \App\Models\Department::where('school_id', $schoolId)->findOrFail($request->department_id);
+
+        $students = User::where('school_id', $schoolId)
+            ->withRole('student')
+            ->with('level')
+            ->whereIn('id', $request->student_ids)
+            ->get();
+
+        $count = 0;
+        foreach ($students as $student) {
+            $student->department_id = (int) $dept->id;
+            if ($student->level && $student->level->section_id) {
+                $student->section_id = (int) $student->level->section_id;
+            }
+            $student->save();
+            $count++;
+        }
+
+        return response()->json([
+            'success'        => true,
+            'message'        => "{$count} student(s) successfully assigned to {$dept->name} department.",
+            'assigned_count' => $count,
+        ]);
+    }
+
+    public function getDomains(): JsonResponse
+    {
+        return response()->json([
+            'affective_domains' => AffectiveDomain::all(),
+            'psychomotor_domains' => PsychomotorDomain::all(),
+        ]);
+    }
+
+}

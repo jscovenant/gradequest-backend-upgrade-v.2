@@ -16,6 +16,8 @@ class SchoolStaffAiCreditAllocation extends Model
     protected $casts = [
         'allocated_credits' => 'integer',
         'used_credits' => 'integer',
+        'personal_credits' => 'integer',
+        'personal_used_credits' => 'integer',
         'is_unlimited' => 'boolean',
     ];
 
@@ -29,7 +31,7 @@ class SchoolStaffAiCreditAllocation extends Model
         return $this->belongsTo(User::class, 'allocated_by');
     }
 
-    public function remainingCredits(): int
+    public function schoolAllocatedRemaining(): int
     {
         if ($this->is_unlimited) {
             return 999999;
@@ -38,12 +40,31 @@ class SchoolStaffAiCreditAllocation extends Model
         return max(0, (int) $this->allocated_credits - (int) $this->used_credits);
     }
 
+    public function personalRemaining(): int
+    {
+        return max(0, (int) ($this->personal_credits ?? 0) - (int) ($this->personal_used_credits ?? 0));
+    }
+
+    public function totalRemaining(): int
+    {
+        if ($this->is_unlimited) {
+            return 999999;
+        }
+
+        return $this->schoolAllocatedRemaining() + $this->personalRemaining();
+    }
+
+    public function remainingCredits(): int
+    {
+        return $this->totalRemaining();
+    }
+
     public function hasSufficientCredits(int $cost): bool
     {
         if ($this->is_unlimited) {
             return true;
         }
 
-        return $this->remainingCredits() >= $cost;
+        return $this->totalRemaining() >= $cost;
     }
 }

@@ -225,6 +225,20 @@ class CbtQuestionImportService
                 $verticalAlign = strtolower((string) $vaNodes->item(0)->nodeValue);
             }
 
+            $isUnderlined = false;
+            $uNodes = $xpath->query('./w:rPr/w:u', $run);
+            if ($uNodes->length > 0) {
+                $uElement = $uNodes->item(0);
+                if ($uElement instanceof \DOMElement) {
+                    $uVal = strtolower(
+                        $uElement->getAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'val')
+                        ?: $uElement->getAttribute('w:val')
+                        ?: ''
+                    );
+                    $isUnderlined = $uVal !== 'none' && $uVal !== 'false' && $uVal !== '0';
+                }
+            }
+
             $runText = '';
             foreach ($xpath->query('.//w:t | .//w:tab | .//w:br | .//w:cr', $run) as $child) {
                 if ($child->localName === 't') {
@@ -237,10 +251,21 @@ class CbtQuestionImportService
             }
 
             if ($runText !== '') {
-                if (($verticalAlign === 'superscript' || $verticalAlign === 'subscript') && trim($runText) !== '') {
-                    $tag = $verticalAlign === 'superscript' ? 'sup' : 'sub';
+                $hasSupSub = ($verticalAlign === 'superscript' || $verticalAlign === 'subscript') && trim($runText) !== '';
+                $hasUnderline = $isUnderlined && trim($runText) !== '';
+
+                if ($hasSupSub || $hasUnderline) {
                     $hasHtmlTag = true;
-                    $segments[] = ['html' => true, 'value' => '<' . $tag . '>' . e(trim($runText)) . '</' . $tag . '>'];
+                    preg_match('/^(\s*)(.*?)(\s*)$/su', $runText, $ws);
+                    $inner = e($ws[2] ?? trim($runText));
+                    if ($hasSupSub) {
+                        $tag = $verticalAlign === 'superscript' ? 'sup' : 'sub';
+                        $inner = '<' . $tag . '>' . $inner . '</' . $tag . '>';
+                    }
+                    if ($hasUnderline) {
+                        $inner = '<u>' . $inner . '</u>';
+                    }
+                    $segments[] = ['html' => true, 'value' => ($ws[1] ?? '') . $inner . ($ws[3] ?? '')];
                 } else {
                     $segments[] = ['html' => false, 'value' => $runText];
                 }
@@ -268,6 +293,7 @@ class CbtQuestionImportService
                 $joined .= $hasHtmlTag ? e($segment['value']) : $segment['value'];
             }
         }
+        $joined = str_replace('</u><u>', '', $joined);
 
         $lines = [];
         foreach (preg_split('/\r\n|\r|\n/', $joined) ?: [] as $rawLine) {
@@ -485,14 +511,15 @@ class CbtQuestionImportService
         $errors = [];
         $current = null;
 
-        $finishPassage = function () use (&$activeGroup, &$passageLines, &$collectingPassage, &$sectionTitle): void {
+        $finishPassage = function () use (&$activeGroup, &$passageLines, &$collectingPassage, &$sectionTitle, &$instructions): void {
             $passage = trim(implode("\n", $passageLines));
             if ($passage !== '') {
                 $activeGroup = [
                     'title' => $sectionTitle,
-                    'instructions' => 'Read the passage carefully and answer the questions that follow.',
+                    'instructions' => $instructions ?: 'Read the passage carefully and answer the questions that follow.',
                     'passage' => $passage,
                 ];
+                $instructions = null;
             }
             $passageLines = [];
             $collectingPassage = false;
@@ -535,7 +562,7 @@ class CbtQuestionImportService
                     continue;
                 }
 
-                if (! preg_match('/^(\d+)[\.\)](?:\s+|(?=[A-Za-z\(\["\'₦\$£€]))/u', $line)) {
+                if (! preg_match('/^(\d+)[\.\)](?:\s+|(?=[^\d\s]))/u', $line)) {
                     $passageLines[] = $line;
                     continue;
                 }
@@ -595,7 +622,7 @@ class CbtQuestionImportService
                 continue;
             }
 
-            if (preg_match('/^(\d+)[\.\)](?:\s+|(?=[A-Za-z\(\["\'₦\$£€]))(.+)$/u', $line, $match)) {
+            if (preg_match('/^(\d+)[\.\)](?:\s+|(?=[^\d\s]))(.+)$/u', $line, $match)) {
                 $finishQuestion();
                 $currentType = $type === 'comprehension' ? 'single_choice' : $type;
                 $current = [
@@ -618,7 +645,7 @@ class CbtQuestionImportService
 
             if (
                 preg_match('/^([A-F])[\.\)]\s+(.+)$/i', $line, $match)
-                || preg_match('/^([A-F])[\.\)](?![A-Za-z]\.)([A-Za-z0-9\(\[\{₦\$£€+\-].*)$/u', $line, $match)
+                || preg_match('/^([A-F])[\.\)](?![A-Za-z]\.)([A-Za-z0-9<\(\[\{"\'“‘_₦\$£€+\-].*)$/u', $line, $match)
             ) {
                 if (! $current) {
                     $errors[] = 'Option "' . $line . '" appears before a question.';

@@ -150,6 +150,12 @@ class ResultTemplateSettingController extends Controller
             ]
         );
 
+        \App\Models\SchoolSetting::where('id', $schoolId)->update([
+            'primary_color' => $validated['primary_color'],
+            'secondary_color' => $validated['secondary_color'],
+            'background_color' => $validated['background_color'],
+        ]);
+
         return response()->json([
             'message' => 'Result design saved successfully.',
             'setting' => $setting->normalized(),

@@ -130,6 +130,12 @@ class SettingController extends Controller
         $settings->fill($data)->save();
         $setting = $settings->fresh();
 
+        \App\Models\ResultTemplateSetting::where('school_id', $setting->id)->update([
+            'primary_color' => $setting->primary_color,
+            'secondary_color' => $setting->secondary_color,
+            'background_color' => $setting->background_color,
+        ]);
+
         return response()->json([
             'message' => 'Settings saved successfully.',
             'school_settings' => [

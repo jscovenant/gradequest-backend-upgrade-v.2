@@ -14,9 +14,12 @@ class BroadsheetV2Service
             throw ValidationException::withMessages(['batch' => 'Batch not found']);
         }
 
-        $studentResults = DB::table('student_results_v2 as sr')
+        $studentResultsQuery = DB::table('student_results_v2 as sr')
             ->join('users as u', 'u.id', '=', 'sr.user_id')
-            ->where('sr.batch_id', $batchId)
+            ->where('sr.batch_id', $batchId);
+        \App\Models\User::applyActiveStudentFilter($studentResultsQuery, 'u');
+
+        $studentResults = $studentResultsQuery
             ->select([
                 'sr.id as student_result_id',
                 'sr.user_id',

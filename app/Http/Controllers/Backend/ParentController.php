@@ -31,9 +31,11 @@ class ParentController extends Controller
             'firstname' => 'required|string|max:100',
             'surname' => 'required|string|max:100',
             'email' => 'required|email|unique:users,email',
-            'phone' => 'required|string|max:20|unique:users,phone',
+            'phone' => 'required|string|max:20',
             'address' => 'nullable|string|max:255',
         ]);
+
+        $this->assertUniqueParentPhone((int) $auth->school_id, (string) $request->phone);
 
         $randomPassword = Str::random(8);
 
@@ -238,6 +240,10 @@ public function assignChild(Request $request)
 
         $parents = User::withRole('parent')
             ->where('school_id', $auth->school_id)
+            ->with(['children' => function ($query) {
+                $query->select('users.id', 'firstname', 'surname', 'reg_no', 'level_id')
+                    ->with('level:id,name');
+            }])
             ->select(
                 'id',
                 'firstname',
@@ -379,10 +385,12 @@ public function update(Request $request, $id)
         'firstname' => 'required|string|max:100',
         'surname' => 'required|string|max:100',
         'email' => ['required', 'email', Rule::unique('users')->ignore($parent->id)],
-        'phone' => ['required', 'string', 'max:20', Rule::unique('users')->ignore($parent->id)],
+        'phone' => ['required', 'string', 'max:20'],
         'address' => 'nullable|string|max:255',
         'password' => 'nullable|string|min:6',
     ]);
+
+    $this->assertUniqueParentPhone((int) $auth->school_id, (string) $request->phone, (int) $parent->id);
 
     $updates = [
         'firstname' => $request->firstname,
@@ -559,6 +567,51 @@ public function myChildren(Request $request)
         'children' => $children,
     ]);
 }
+/**
+ * Ensure a parent phone number is only checked against active parent accounts in the same school,
+ * so guardian numbers previously saved on student rows or other schools do not block registration.
+ */
+private function assertUniqueParentPhone(int $schoolId, string $phone, ?int $ignoreParentId = null): void
+{
+    $trimmed = trim($phone);
+    if ($trimmed === '') {
+        return;
+    }
+
+    $digits = preg_replace('/\D+/', '', $trimmed) ?: '';
+    $candidates = [$trimmed];
+    if ($digits !== '') {
+        $candidates[] = $digits;
+        $candidates[] = '+' . $digits;
+        if (str_starts_with($digits, '0') && strlen($digits) === 11) {
+            $intl = '234' . substr($digits, 1);
+            $candidates[] = $intl;
+            $candidates[] = '+' . $intl;
+        } elseif (str_starts_with($digits, '234') && strlen($digits) === 13) {
+            $candidates[] = '0' . substr($digits, 3);
+        }
+    }
+    $candidates = array_values(array_unique(array_filter($candidates)));
+
+    $conflict = User::query()
+        ->where('school_id', $schoolId)
+        ->whereRaw("LOWER(TRIM(role)) IN ('parent', 'guardian')")
+        ->where('status', 1)
+        ->when($ignoreParentId, fn ($q) => $q->where('id', '!=', $ignoreParentId))
+        ->where(function ($q) use ($candidates) {
+            $q->whereIn('phone', $candidates)
+              ->orWhereIn('phone_normalized', $candidates);
+        })
+        ->first(['id', 'firstname', 'surname', 'phone']);
+
+    if ($conflict) {
+        $holderName = trim(($conflict->firstname ?? '') . ' ' . ($conflict->surname ?? '')) ?: 'another parent';
+        throw \Illuminate\Validation\ValidationException::withMessages([
+            'phone' => ["Phone number {$trimmed} is already registered to {$holderName} in this school."],
+        ]);
+    }
+}
+
 private function readableDefaultPassword(User $user): ?string
 {
     try {

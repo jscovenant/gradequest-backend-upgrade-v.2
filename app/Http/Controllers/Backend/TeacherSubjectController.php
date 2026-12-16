@@ -21,6 +21,7 @@ class TeacherSubjectController extends Controller
         return response()->json([
             'teachers' => $this->teachersPayload($schoolId),
             'subjects' => $this->subjectsQuery($schoolId)->get(),
+            'classes' => \App\Models\StudentClass::where('school_id', $schoolId)->whereNull('archived_at')->select('id', 'name', 'section_id')->orderBy('name')->get(),
             'assignments' => $this->assignmentsPayload($schoolId),
         ]);
     }
@@ -80,6 +81,8 @@ class TeacherSubjectController extends Controller
                 ], [
                     'school_id' => $schoolId,
                 ]);
+
+                Subject::where('id', (int) $subjectId)->whereNotNull('archived_at')->update(['archived_at' => null]);
             }
         });
 
@@ -105,6 +108,24 @@ class TeacherSubjectController extends Controller
             abort_unless($teacher, 422, 'Selected teacher is invalid for this school.');
 
             return response()->json($this->eligibleSubjectsForTeacher($schoolId, $teacherId)->get());
+        }
+
+        $authUser = Auth::user();
+        $authRole = strtolower((string) ($authUser->role ?? ''));
+        $isTeacher = in_array($authRole, ['teacher', 'class_teacher', 'subject_teacher'], true);
+
+        if ($isTeacher && ($request->boolean('for_cbt') || $request->boolean('assigned_only'))) {
+            $assignedIds = TeacherSubject::query()
+                ->where('teacher_id', (int) $authUser->id)
+                ->pluck('subject_id')
+                ->filter()
+                ->all();
+
+            return response()->json(
+                $this->subjectsQuery($schoolId)
+                    ->whereIn('id', ! empty($assignedIds) ? $assignedIds : [0])
+                    ->get()
+            );
         }
 
         return response()->json($this->subjectsQuery($schoolId)->get());
@@ -232,8 +253,11 @@ class TeacherSubjectController extends Controller
                 'id' => (int) ($row->assignment_id ?? 0),
                 'teacher_id' => (int) $row->teacher_id,
                 'subject_id' => (int) $row->subject_id,
+                'subject_name' => $row->subject_name ?: ('Subject #' . $row->subject_id),
                 'class_id' => $row->class_id ? (int) $row->class_id : null,
                 'class_name' => $row->class_name,
+                'section_name' => $row->section_name,
+                'department_name' => $row->department_name,
                 'teacher' => [
                     'id' => (int) $row->teacher_id,
                     'firstname' => $row->teacher_firstname,
@@ -241,7 +265,7 @@ class TeacherSubjectController extends Controller
                 ],
                 'subject' => [
                     'id' => (int) $row->subject_id,
-                    'name' => $row->subject_name,
+                    'name' => $row->subject_name ?: ('Subject #' . $row->subject_id),
                     'section_id' => $row->section_id ? (int) $row->section_id : null,
                     'department_id' => $row->department_id ? (int) $row->department_id : null,
                     'class_id' => $row->subject_class_id ? (int) $row->subject_class_id : null,

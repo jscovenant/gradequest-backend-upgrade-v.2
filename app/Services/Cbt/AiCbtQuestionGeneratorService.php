@@ -35,8 +35,13 @@ class AiCbtQuestionGeneratorService
             throw new RuntimeException('AI returned an invalid question structure. Try again with fewer questions or clearer topics.');
         }
 
+        $normalized = $this->normalizeDraft($draft, $data);
+        if (($normalized['summary']['questions_detected'] ?? 0) === 0) {
+            throw new RuntimeException('AI did not return any questions. Please try again with clearer topics or uploaded notes.');
+        }
+
         return [
-            'draft' => $this->normalizeDraft($draft, $data),
+            'draft' => $normalized,
             'usage' => $result['usage'] ?? [
                 'model' => $result['model'] ?? config('gemini.model'),
                 'input_tokens' => 0,

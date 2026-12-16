@@ -48,12 +48,14 @@ class ResultTemplateSetting extends Model
 
     public static function defaults(?int $schoolId = null): array
     {
+        $school = $schoolId ? SchoolSetting::find($schoolId) : null;
+
         return [
             'school_id' => $schoolId,
             'template_key' => 'classic_academic',
-            'primary_color' => '#0f3d7a',
-            'secondary_color' => '#c9a84c',
-            'background_color' => '#ffffff',
+            'primary_color' => $school?->primary_color ?: '#0f3d7a',
+            'secondary_color' => $school?->secondary_color ?: '#c9a84c',
+            'background_color' => $school?->background_color ?: '#ffffff',
             'font_family' => 'Arial',
             'display_options' => self::DEFAULT_DISPLAY_OPTIONS,
         ];
@@ -62,6 +64,16 @@ class ResultTemplateSetting extends Model
     public function normalized(): array
     {
         $data = $this->toArray();
+
+        if (empty($this->updated_by) && ! empty($this->school_id)) {
+            $school = SchoolSetting::find($this->school_id);
+            if ($school) {
+                $data['primary_color'] = $school->primary_color ?: ($data['primary_color'] ?? '#0f3d7a');
+                $data['secondary_color'] = $school->secondary_color ?: ($data['secondary_color'] ?? '#c9a84c');
+                $data['background_color'] = $school->background_color ?: ($data['background_color'] ?? '#ffffff');
+            }
+        }
+
         $data['display_options'] = array_merge(
             self::DEFAULT_DISPLAY_OPTIONS,
             is_array($this->display_options) ? $this->display_options : []

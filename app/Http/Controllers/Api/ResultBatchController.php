@@ -15,6 +15,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 
 use App\Models\StudentRecord;
+use App\Models\StudentResultV2;
 use App\Models\Subject;
 use App\Models\Term;
 use App\Models\User;
@@ -321,6 +322,16 @@ public function resolve(ResolveBatchRequest $request): JsonResponse
       ], 422);
     }
 
+    $billingClearance = $summary['billing_clearance'] ?? [];
+    if ((int) ($billingClearance['cleared_count'] ?? 0) === 0) {
+      return response()->json([
+        'status' => 'platform_fee_required',
+        'message' => $billingClearance['message'] ?? 'Publishing blocked: SchoolProfit platform fee has not been paid for any student in this batch.',
+        'billing_clearance' => $billingClearance,
+        'review' => $summary,
+      ], 402);
+    }
+
     $batch->forceFill([
       'status' => 'published',
       'published_at' => now(),
@@ -331,10 +342,31 @@ public function resolve(ResolveBatchRequest $request): JsonResponse
 
     DB::afterCommit(fn () => ResultPublished::dispatch((int) $batch->id, (int) $batch->school_id));
 
+    $clearedCount = (int) ($billingClearance['cleared_count'] ?? 0);
+    $blockedCount = (int) ($billingClearance['blocked_count'] ?? 0);
+    $pubMessage = $blockedCount > 0
+      ? "Results published. {$clearedCount} cleared student(s) unlocked; {$blockedCount} unpaid student(s) remain locked until their platform fee is settled."
+      : 'Results published. Parents and students can now view them.';
+
     return response()->json([
-      'message' => 'Results published. Parents and students can now view them.',
+      'message' => $pubMessage,
+      'batch' => $batch->fresh(),
+      'review' => $this->batchReviewSummary($batch->fresh()),
+      'billing_clearance' => $billingClearance,
+    ]);
+  }
+
+  public function refreshClearance(Request $request, ResultBatch $batch): JsonResponse
+  {
+    $this->ensureSameSchool($request, $batch);
+
+    $summary = $this->batchReviewSummary($batch->fresh());
+
+    return response()->json([
+      'message' => $summary['billing_clearance']['message'] ?? 'Platform fee clearance refreshed.',
       'batch' => $batch->fresh(),
       'review' => $summary,
+      'billing_clearance' => $summary['billing_clearance'] ?? null,
     ]);
   }
 
@@ -375,14 +407,28 @@ public function students(Request $request, ResultBatch $batch): JsonResponse
     return response()->json(['message' => 'Unauthorized batch access'], 403);
   }
 
-  $students = User::query()
+  $billingClearance = $this->schoolBillingService->batchAcademicClearanceSummary(
+    (int) $batch->school_id,
+    (int) $batch->id,
+    (int) $batch->class_id,
+    (string) $batch->session,
+    (string) $batch->term
+  );
+  $perStudentClearance = $billingClearance['per_student'] ?? [];
+
+  $studentsQuery = User::query()
     ->where('users.school_id', $batch->school_id)
-    ->where('users.role', 'Student')
+    ->whereRaw('LOWER(users.role) = ?', ['student'])
     ->where('users.level_id', $batch->class_id)
     ->leftJoin('student_results_v2 as sr', function ($join) use ($batch) {
       $join->on('sr.user_id', '=', 'users.id')
            ->where('sr.batch_id', '=', $batch->id);
-    })
+    });
+  User::applyActiveStudentFilter($studentsQuery, 'users');
+
+  $teacherEnteredSql = StudentResultV2::teacherEnteredWhereSql('sr');
+
+  $students = $studentsQuery
     ->orderBy('users.reg_no')
     ->select([
       'users.id',
@@ -392,24 +438,27 @@ public function students(Request $request, ResultBatch $batch): JsonResponse
       'users.photo',
       'sr.id as student_result_id',
       'sr.updated_at as saved_at',
+      DB::raw("CASE WHEN sr.id IS NOT NULL AND ({$teacherEnteredSql}) THEN 1 ELSE 0 END as is_teacher_completed"),
     ])
     ->get()
-    ->map(function ($s) {
-      $completed = !empty($s->student_result_id);
+    ->map(function ($s) use ($perStudentClearance) {
+      $completed = !empty($s->student_result_id) && !empty($s->is_teacher_completed);
+      $id = (int) $s->id;
 
       return [
-        'id' => (int) $s->id,
+        'id' => $id,
         'reg_no' => $s->reg_no ?? '',
         'firstname' => $s->firstname ?? '',
         'surname' => $s->surname ?? '',
         'photo' => $s->photo_url ?? null,
         'status' => $completed ? 'completed' : 'pending',
         'saved_at' => $completed ? $s->saved_at : null,
+        'platform_fee_cleared' => (bool) ($perStudentClearance[$id] ?? false),
       ];
     })
     ->values();
 
-  return response()->json(['data' => $students]);
+  return response()->json(['data' => $students, 'billing_clearance' => $billingClearance]);
 }
 
 private function ensureSameSchool(Request $request, ResultBatch $batch): void
@@ -440,7 +489,12 @@ private function ensureCanEnterBatchResults(Request $request, ResultBatch $batch
     return;
   }
 
-  abort_if(! in_array($role, ['teacher', 'class_teacher', 'subject_teacher'], true), 403, 'Only authorized school staff can enter or upload results.');
+  // Pure subject teachers are strictly prohibited from entering/editing term results
+  if ($role === 'subject_teacher') {
+    abort(403, 'Subject teachers are not authorized to enter term results. Term result entry is handled exclusively by the assigned Class Teacher.');
+  }
+
+  abort_if(! in_array($role, ['teacher', 'class_teacher'], true), 403, 'Only authorized class teachers and administrators can enter results.');
 
   $assigned = TeacherEnrollment::query()
     ->where(function ($q) use ($batch) {
@@ -458,7 +512,7 @@ private function ensureCanEnterBatchResults(Request $request, ResultBatch $batch
     ->where('level_id', (int) $batch->class_id)
     ->exists();
 
-  abort_if(! $assigned, 403, 'You can only enter or upload results for students in your assigned class.');
+  abort_if(! $assigned, 403, 'You can only enter results for students in your assigned class as an enrolled Class Teacher.');
 }
 
 private function ensureCanManageResultPublication(Request $request, ResultBatch $batch): void
@@ -471,30 +525,38 @@ private function ensureCanManageResultPublication(Request $request, ResultBatch 
 
 private function batchReviewSummary(ResultBatch $batch): array
 {
-  $totalStudents = User::query()
-    ->where('school_id', $batch->school_id)
-    ->whereRaw('LOWER(role) = ?', ['student'])
-    ->where('level_id', $batch->class_id)
-    ->count();
+  $totalStudentsQuery = User::query()
+    ->where('users.school_id', $batch->school_id)
+    ->whereRaw('LOWER(users.role) = ?', ['student'])
+    ->where('users.level_id', $batch->class_id);
+  User::applyActiveStudentFilter($totalStudentsQuery, 'users');
+  $totalStudents = $totalStudentsQuery
+    ->distinct('users.id')
+    ->count('users.id');
 
-  $completedStudents = DB::table('student_results_v2 as sr')
+  $completedStudentsQuery = DB::table('student_results_v2 as sr')
     ->join('users as u', 'u.id', '=', 'sr.user_id')
     ->where('sr.batch_id', $batch->id)
     ->where('u.school_id', $batch->school_id)
     ->whereRaw('LOWER(u.role) = ?', ['student'])
-    ->where('u.level_id', $batch->class_id)
+    ->where('u.level_id', $batch->class_id);
+  User::applyActiveStudentFilter($completedStudentsQuery, 'u');
+  StudentResultV2::applyTeacherEnteredFilter($completedStudentsQuery, 'sr');
+  $completedStudents = $completedStudentsQuery
     ->distinct('sr.user_id')
     ->count('sr.user_id');
 
-  $missingStudents = User::query()
+  $missingStudentsQuery = User::query()
     ->where('users.school_id', $batch->school_id)
     ->whereRaw('LOWER(users.role) = ?', ['student'])
     ->where('users.level_id', $batch->class_id)
+    ->activeStudent()
     ->leftJoin('student_results_v2 as sr', function ($join) use ($batch) {
       $join->on('sr.user_id', '=', 'users.id')
            ->where('sr.batch_id', '=', $batch->id);
-    })
-    ->whereNull('sr.id')
+    });
+  StudentResultV2::applyPendingOrCbtOnlyFilter($missingStudentsQuery, 'sr');
+  $missingStudents = $missingStudentsQuery
     ->orderBy('users.surname')
     ->orderBy('users.firstname')
     ->limit(20)
@@ -512,14 +574,24 @@ private function batchReviewSummary(ResultBatch $batch): array
     ->count();
 
   $missingCount = max(0, $totalStudents - $completedStudents);
+  $billingClearance = $this->schoolBillingService->batchAcademicClearanceSummary(
+    (int) $batch->school_id,
+    (int) $batch->id,
+    (int) $batch->class_id,
+    (string) $batch->session,
+    (string) $batch->term
+  );
+  $hasPaidStudents = (int) ($billingClearance['cleared_count'] ?? 0) > 0;
 
   $simpleStatus = match ($batch->status) {
     'draft' => 'Teachers are still entering results.',
     'computed' => 'Results are ready for admin review.',
-    'approved' => 'Results have been approved and are waiting to be published.',
+    'approved' => ! $hasPaidStudents
+      ? 'Approved, but publishing is locked until at least the cleared students have settled their SchoolProfit platform fee.'
+      : 'Results have been approved and are waiting to be published.',
     'published' => $missingCount > 0
       ? "{$missingCount} student(s) in this class still do not have a result in this published batch."
-      : 'Results have been published for parents and students.',
+      : 'Results have been published. Only students with settled platform fees are unlocked.',
     default => 'Result status is unknown.',
   };
 
@@ -533,8 +605,9 @@ private function batchReviewSummary(ResultBatch $batch): array
     'open_high_alerts' => $openHighAlerts,
     'is_complete' => $completedStudents > 0,
     'can_approve' => $completedStudents > 0 && $openHighAlerts === 0,
-    'can_publish' => in_array($batch->status, ['approved', 'published'], true) && $completedStudents > 0 && $openHighAlerts === 0,
+    'can_publish' => in_array($batch->status, ['approved', 'published'], true) && $completedStudents > 0 && $openHighAlerts === 0 && $hasPaidStudents,
     'simple_status' => $simpleStatus,
+    'billing_clearance' => $billingClearance,
   ];
 }
 
@@ -568,6 +641,18 @@ public function resultForm(int $batchId, int $studentId)
         ], 403);
     }
 
+    if (! $student->isActiveStudentAccount()) {
+        $hasExistingBatchResult = DB::table('student_results_v2')
+            ->where('batch_id', $batch->id)
+            ->where('user_id', $student->id)
+            ->exists();
+        if (! $hasExistingBatchResult) {
+            return response()->json([
+                'message' => 'This student account is inactive/withdrawn/graduated and cannot be entered in new results.',
+            ], 403);
+        }
+    }
+
     $activeTermName = Term::query()
         ->where('school_id', $schoolId)
         ->whereNull('archived_at')
@@ -582,13 +667,6 @@ public function resultForm(int $batchId, int $studentId)
         (string) $batch->session,
         (string) $batch->term
     );
-
-    if (! $billingStatus['allowed']) {
-        return response()->json([
-            'message' => $billingStatus['message'],
-            'billing' => $billingStatus,
-        ], 402);
-    }
 
     // Subjects offered by this exact student for the batch period.
     $sessionId = DB::table('academic_sessions')
@@ -606,6 +684,27 @@ public function resultForm(int $batchId, int $studentId)
         $sessionId ? (int) $sessionId : null,
         $termId ? (int) $termId : null
     );
+    $excludedSubjects = $this->subjectService->excludedSubjectsForStudent(
+        $student,
+        $sessionId ? (int) $sessionId : null,
+        $termId ? (int) $termId : null
+    );
+
+    $cbtAccess = app(\App\Services\CbtAccessService::class);
+    $fullCbtPackage = $cbtAccess->hasFullCbtPackage($schoolId);
+    $activeEditionTier = $cbtAccess->activeEditionTier($schoolId);
+    $cbtObjectiveScores = $fullCbtPackage
+        ? $cbtAccess->studentObjectiveScoresForBatch(
+            $schoolId,
+            $student,
+            (int) $batch->class_id,
+            (string) $batch->term,
+            (string) $batch->session,
+            $subjects
+        )
+        : [];
+    $sectionId = $student->section_id ?: ($student->level?->section_id ?? null);
+    $gradingScale = $cbtAccess->resolveGradingScale($schoolId, $sectionId ? (int) $sectionId : null);
 
     // Existing results
     $existing = $this->repo->getV2StudentResult($batch->id, $student->id);
@@ -614,15 +713,47 @@ public function resultForm(int $batchId, int $studentId)
     if ($existing) {
         $rows = $this->repo->getV2StudentResultRows($existing->id);
 
-        $normalizedRows = $rows->map(function ($r) {
+        $normalizedRows = $rows->map(function ($r) use ($fullCbtPackage, $cbtObjectiveScores) {
+            $sid = (int) $r->subject_id;
+            $cbtEntry = $fullCbtPackage ? ($cbtObjectiveScores[$sid] ?? null) : null;
+            $autoCbtObj = ($cbtEntry && ! empty($cbtEntry['has_attempt']) && $cbtEntry['score'] !== null)
+                ? round((float) $cbtEntry['score'], 2)
+                : null;
+
+            $savedCbtObj = property_exists($r, 'cbt_obj') && $r->cbt_obj !== null ? round((float) $r->cbt_obj, 2) : null;
+            $savedTheory = property_exists($r, 'theory') && $r->theory !== null ? round((float) $r->theory, 2) : null;
+            $isAbsent = ($r->grade === 'ABS' || strtolower((string)$r->remark) === 'absent');
+
+            $cbtObj = null;
+            $theory = null;
+            if ($fullCbtPackage) {
+                // Priority: saved cbt_obj (manual entry or previous save) or auto CBT score
+                $cbtObj = $savedCbtObj !== null ? $savedCbtObj : $autoCbtObj;
+                if ($savedTheory !== null) {
+                    $theory = $savedTheory;
+                } elseif (! is_null($r->exam) && $cbtObj !== null && (float) $r->exam >= $cbtObj) {
+                    $theory = round((float) $r->exam - $cbtObj, 2);
+                } elseif (! is_null($r->exam) && $cbtObj === null) {
+                    $theory = round((float) $r->exam, 2);
+                }
+            }
+
+            $examScore = is_null($r->exam) ? null : round((float) $r->exam, 2);
+            if ($fullCbtPackage && !$isAbsent && ($cbtObj !== null || $theory !== null)) {
+                $examScore = round((float) ($cbtObj ?? 0) + (float) ($theory ?? 0), 2);
+            }
+
             return [
-                'subject_id' => (int) $r->subject_id,
+                'subject_id' => $sid,
                 'ca' => $r->ca_raw ? json_decode($r->ca_raw, true) : [],
                 'ca_total' => isset($r->ca_total) ? (float) $r->ca_total : null,
-                'exam' => is_null($r->exam) ? null : (int) $r->exam,
-                'total' => is_null($r->total) ? null : (int) $r->total,
+                'cbt_obj' => $cbtObj,
+                'theory' => $theory,
+                'exam' => $isAbsent ? 'ABS' : $examScore,
+                'total' => is_null($r->total) ? null : round((float) $r->total, 2),
                 'grade' => $r->grade,
                 'remark' => $r->remark,
+                'is_absent' => $isAbsent,
                 'subject_position' => $r->subject_position ?? null,
                 'carry_over' => $r->carry_over_json ? json_decode($r->carry_over_json, true) : null,
             ];
@@ -785,6 +916,7 @@ public function resultForm(int $batchId, int $studentId)
         'batch' => $batch,
         'student' => $student,
         'subjects' => $subjects,
+        'excluded_subjects' => $excludedSubjects,
         'term' => $batch->term,
         'session' => $batch->session,
         'existing' => $existingPayload,
@@ -794,6 +926,10 @@ public function resultForm(int $batchId, int $studentId)
         'carry_over_preview' => $carryOverPreview,
         'report_column_policy' => $this->resultColumnPolicy($schoolId, (int) $batch->class_id, (string) $batch->term),
         'billing' => $billingStatus,
+        'full_cbt_package' => $fullCbtPackage,
+        'active_edition_tier' => $activeEditionTier,
+        'cbt_objective_scores' => (object) $cbtObjectiveScores,
+        'grading_scale' => $gradingScale,
         'warnings' => [],
     ]);
 }

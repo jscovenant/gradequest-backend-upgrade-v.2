@@ -118,17 +118,28 @@ class ResultRepository
    */
   public function getV2StudentResultRows(int $studentResultId)
   {
+    $columns = [
+      'subject_id',
+      'ca_raw',
+      'ca_total',
+      'exam',
+      'total',
+      'grade',
+      'remark',
+      'subject_position',
+      'carry_over_json',
+    ];
+
+    if (\Illuminate\Support\Facades\Schema::hasColumn('subject_results_v2', 'cbt_obj')) {
+      $columns[] = 'cbt_obj';
+    }
+    if (\Illuminate\Support\Facades\Schema::hasColumn('subject_results_v2', 'theory')) {
+      $columns[] = 'theory';
+    }
+
     return DB::table('subject_results_v2')
       ->where('student_result_id', $studentResultId)
-      ->select([
-        'subject_id',
-        'ca_raw',
-        'exam',
-        'total',
-        'grade',
-        'remark',
-        'carry_over_json',
-      ])
+      ->select($columns)
       ->get();
   }
 

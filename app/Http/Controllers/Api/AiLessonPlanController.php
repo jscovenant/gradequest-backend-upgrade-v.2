@@ -88,14 +88,24 @@ class AiLessonPlanController extends Controller
         $creditCost = $credits->costForFeature($featureKey);
         $credits->assertCreditsAvailable($schoolId, $featureKey, $creditCost, $auth);
 
+        $ref = $this->reference('ai-scheme', $schoolId);
+
         try {
-            $result = $generator->generateScheme($data + ['school_context' => 'Nigerian/African primary and secondary school classroom']);
+            $result = $credits->executeWithCreditRollback(
+                $schoolId,
+                $featureKey,
+                $creditCost,
+                $ref,
+                $auth,
+                function ($tx) use ($generator, $data) {
+                    return $generator->generateScheme($data + ['school_context' => 'Nigerian/African primary and secondary school classroom']);
+                }
+            );
         } catch (Throwable $exception) {
             $this->logAiUsage($request, $featureKey, 'failed', [], ['error' => $exception->getMessage(), 'input' => $data]);
-            return response()->json(['message' => $exception->getMessage() ?: 'Unable to generate scheme of work at this time.'], 422);
+            return response()->json(['message' => $exception->getMessage() ?: 'Unable to generate scheme of work at this time. Any reserved credits have been refunded.'], 422);
         }
 
-        $usage = $credits->consumeCredits($schoolId, $featureKey, $creditCost, $this->reference('ai-scheme', $schoolId), $data, $auth);
         $schemeData = $result['scheme'];
         $scheme = LessonScheme::query()->create($scope + [
             'school_id' => $schoolId,
@@ -111,9 +121,10 @@ class AiLessonPlanController extends Controller
             'status' => 'active',
         ]);
 
-        $this->logAiUsage($request, $featureKey, 'success', $result['usage'] ?? [], ['scheme_id' => $scheme->id], $usage->id, $creditCost);
+        $this->logAiUsage($request, $featureKey, 'success', $result['usage'] ?? [], ['scheme_id' => $scheme->id], null, $creditCost);
+        $creditSummary = $credits->getCreditSummary($schoolId, $auth);
 
-        return response()->json(['message' => 'Scheme of work generated and saved.', 'scheme' => $scheme, 'ai_credits' => $this->creditPayload($usage, $creditCost)]);
+        return response()->json(['message' => 'Scheme of work generated and saved.', 'scheme' => $scheme, 'ai_credits' => ['charged' => $creditCost, 'remaining' => $creditSummary['remaining_credits'] ?? 0]]);
     }
 
     public function generate(Request $request, AiLessonPlanGeneratorService $generator, SubscriptionAiCreditService $credits): JsonResponse
@@ -136,14 +147,24 @@ class AiLessonPlanController extends Controller
         $creditCost = $credits->costForFeature($featureKey);
         $credits->assertCreditsAvailable($schoolId, $featureKey, $creditCost, $auth);
 
+        $ref = $this->reference('ai-lesson-plan', $schoolId);
+
         try {
-            $result = $generator->generate($data);
+            $result = $credits->executeWithCreditRollback(
+                $schoolId,
+                $featureKey,
+                $creditCost,
+                $ref,
+                $auth,
+                function ($tx) use ($generator, $data) {
+                    return $generator->generate($data);
+                }
+            );
         } catch (Throwable $exception) {
             $this->logAiUsage($request, $featureKey, 'failed', [], ['error' => $exception->getMessage(), 'input' => $data]);
-            return response()->json(['message' => $exception->getMessage() ?: 'Unable to generate lesson plan at this time.'], 422);
+            return response()->json(['message' => $exception->getMessage() ?: 'Unable to generate lesson plan at this time. Any reserved credits have been refunded.'], 422);
         }
 
-        $usage = $credits->consumeCredits($schoolId, $featureKey, $creditCost, $this->reference('ai-lesson-plan', $schoolId), $data, $auth);
         $plan = $result['lesson_plan'];
         $record = GeneratedLessonPlan::query()->create($scope + [
             'school_id' => $schoolId,
@@ -157,9 +178,10 @@ class AiLessonPlanController extends Controller
             'status' => 'draft',
         ]);
 
-        $this->logAiUsage($request, $featureKey, 'success', $result['usage'] ?? [], ['lesson_plan_id' => $record->id], $usage->id, $creditCost);
+        $this->logAiUsage($request, $featureKey, 'success', $result['usage'] ?? [], ['lesson_plan_id' => $record->id], null, $creditCost);
+        $creditSummary = $credits->getCreditSummary($schoolId, $auth);
 
-        return response()->json(['message' => 'Lesson plan generated and saved.', 'lesson_plan' => $plan, 'record' => $record, 'ai_credits' => $this->creditPayload($usage, $creditCost)]);
+        return response()->json(['message' => 'Lesson plan generated and saved.', 'lesson_plan' => $plan, 'record' => $record, 'ai_credits' => ['charged' => $creditCost, 'remaining' => $creditSummary['remaining_credits'] ?? 0]]);
     }
 
     public function generateNote(Request $request, AiLessonPlanGeneratorService $generator, SubscriptionAiCreditService $credits): JsonResponse
@@ -188,17 +210,27 @@ class AiLessonPlanController extends Controller
         $scheme = ! empty($data['scheme_id']) ? LessonScheme::query()->where('school_id', $schoolId)->find($data['scheme_id']) : null;
         $plan = ! empty($data['lesson_plan_id']) ? GeneratedLessonPlan::query()->where('school_id', $schoolId)->find($data['lesson_plan_id']) : null;
 
+        $ref = $this->reference('ai-lesson-note', $schoolId);
+
         try {
-            $result = $generator->generateLessonNote($data + [
-                'scheme_context' => $scheme?->only(['title', 'topics', 'content']),
-                'lesson_plan' => $plan?->plan,
-            ]);
+            $result = $credits->executeWithCreditRollback(
+                $schoolId,
+                $featureKey,
+                $creditCost,
+                $ref,
+                $auth,
+                function ($tx) use ($generator, $data, $scheme, $plan) {
+                    return $generator->generateLessonNote($data + [
+                        'scheme_context' => $scheme?->only(['title', 'topics', 'content']),
+                        'lesson_plan' => $plan?->plan,
+                    ]);
+                }
+            );
         } catch (Throwable $exception) {
             $this->logAiUsage($request, $featureKey, 'failed', [], ['error' => $exception->getMessage(), 'input' => $data]);
-            return response()->json(['message' => $exception->getMessage() ?: 'Unable to generate lesson note at this time.'], 422);
+            return response()->json(['message' => $exception->getMessage() ?: 'Unable to generate lesson note at this time. Any reserved credits have been refunded.'], 422);
         }
 
-        $usage = $credits->consumeCredits($schoolId, $featureKey, $creditCost, $this->reference('ai-lesson-note', $schoolId), $data, $auth);
         $noteData = $result['lesson_note'];
         $note = LessonNote::query()->create($scope + [
             'school_id' => $schoolId,
@@ -214,9 +246,370 @@ class AiLessonPlanController extends Controller
             'status' => 'draft',
         ]);
 
-        $this->logAiUsage($request, $featureKey, 'success', $result['usage'] ?? [], ['lesson_note_id' => $note->id], $usage->id, $creditCost);
+        $this->logAiUsage($request, $featureKey, 'success', $result['usage'] ?? [], ['lesson_note_id' => $note->id], null, $creditCost);
+        $creditSummary = $credits->getCreditSummary($schoolId, $auth);
 
-        return response()->json(['message' => 'Lesson note generated and saved.', 'lesson_note' => $note, 'ai_credits' => $this->creditPayload($usage, $creditCost)]);
+        return response()->json(['message' => 'Lesson note generated and saved.', 'lesson_note' => $note, 'ai_credits' => ['charged' => $creditCost, 'remaining' => $creditSummary['remaining_credits'] ?? 0]]);
+    }
+
+    /**
+     * POST /api/teacher/ai/lesson-note
+     * Generates a WAEC/NERDC-aligned lesson note for an assigned subject, persists it, and handles credit rollback.
+     */
+    public function generateNoteForTeacher(Request $request, AiLessonPlanGeneratorService $generator, SubscriptionAiCreditService $credits): JsonResponse
+    {
+        $auth = $request->user();
+        $this->authorizeTeacherOrAdmin($auth);
+        $schoolId = (int) ($auth->school_id ?? 0);
+
+        $data = $request->validate([
+            'subject' => 'required_without:subject_id|nullable|string|max:150',
+            'subject_id' => 'nullable|integer',
+            'class_level' => 'nullable|string|max:150',
+            'class' => 'nullable|string|max:150',
+            'level_id' => 'nullable|integer',
+            'topic' => 'required|string|max:200',
+            'curriculum' => 'nullable|string|max:120',
+            'depth' => 'nullable|in:short,standard,detailed',
+            'teacher_notes' => 'nullable|string|max:5000',
+            'term' => 'nullable|string|max:80',
+            'academic_session_id' => 'nullable|integer',
+            'term_id' => 'nullable|integer',
+        ]);
+
+        $subjectName = trim((string) ($data['subject'] ?? ''));
+        $className = trim((string) ($data['class_level'] ?? $data['class'] ?? ''));
+        $levelId = ! empty($data['level_id']) ? (int) $data['level_id'] : null;
+        $subjectId = ! empty($data['subject_id']) ? (int) $data['subject_id'] : null;
+
+        // Resolve subject
+        if ($subjectId) {
+            $subjectObj = Subject::query()->where('school_id', $schoolId)->whereKey($subjectId)->first();
+            abort_unless($subjectObj, 422, 'Selected subject was not found.');
+            $subjectName = $subjectObj->name;
+        } elseif ($subjectName !== '') {
+            $subjectObj = Subject::query()->where('school_id', $schoolId)->whereRaw('LOWER(name) = ?', [strtolower($subjectName)])->first();
+            if ($subjectObj) {
+                $subjectId = (int) $subjectObj->id;
+            }
+        }
+
+        // Enforce Subject-level Authorization for teachers
+        if ($this->isTeacher($auth)) {
+            $allowedSubjectIds = $this->teacherSubjectIds($auth, $schoolId);
+            $enrolledLevelIds = $this->teacherLevelIds($auth, $schoolId);
+
+            if (! empty($enrolledLevelIds)) {
+                $classSectionIds = StudentClass::query()
+                    ->where('school_id', $schoolId)
+                    ->whereIn('id', $enrolledLevelIds)
+                    ->pluck('section_id')
+                    ->filter()
+                    ->all();
+
+                $classSubjectIds = Subject::query()
+                    ->where('school_id', $schoolId)
+                    ->where(function ($q) use ($enrolledLevelIds, $classSectionIds) {
+                        $q->whereIn('class_id', $enrolledLevelIds);
+                        if (! empty($classSectionIds)) {
+                            $q->orWhere(function ($sq) use ($classSectionIds) {
+                                $sq->whereNull('class_id')
+                                    ->whereIn('section_id', $classSectionIds);
+                            });
+                        }
+                    })
+                    ->pluck('id')
+                    ->all();
+                $allowedSubjectIds = array_unique(array_merge($allowedSubjectIds, $classSubjectIds));
+            }
+
+            $allowedSubjectNames = Subject::query()
+                ->where('school_id', $schoolId)
+                ->whereIn('id', $allowedSubjectIds)
+                ->pluck('name')
+                ->map(fn ($n) => strtolower(trim($n)))
+                ->all();
+
+            $isSubjectAuthorized = false;
+            if ($subjectId && in_array($subjectId, $allowedSubjectIds, true)) {
+                $isSubjectAuthorized = true;
+            } elseif ($subjectName !== '' && in_array(strtolower($subjectName), $allowedSubjectNames, true)) {
+                $isSubjectAuthorized = true;
+            }
+
+            if (! $isSubjectAuthorized) {
+                return response()->json([
+                    'message' => "Authorization error: You are only permitted to generate lesson notes for subjects assigned to you by the school ({$subjectName} is not in your assigned subjects).",
+                ], 403);
+            }
+        }
+
+        if (empty($className)) {
+            $className = 'General Class';
+        }
+
+        $featureKey = 'ai_lesson_note_generator';
+        $creditCost = $credits->costForFeature($featureKey);
+        $credits->assertCreditsAvailable($schoolId, $featureKey, $creditCost, $auth);
+
+        $ref = $this->reference('ai-teacher-note', $schoolId);
+
+        try {
+            $result = $credits->executeWithCreditRollback(
+                $schoolId,
+                $featureKey,
+                $creditCost,
+                $ref,
+                $auth,
+                function ($tx) use ($generator, $data, $subjectName, $className) {
+                    return $generator->generateLessonNote([
+                        'subject' => $subjectName,
+                        'class' => $className,
+                        'topic' => $data['topic'],
+                        'curriculum' => $data['curriculum'] ?? 'WAEC_NERDC',
+                        'depth' => $data['depth'] ?? 'standard',
+                        'teacher_notes' => $data['teacher_notes'] ?? null,
+                    ]);
+                }
+            );
+        } catch (Throwable $exception) {
+            $this->logAiUsage($request, $featureKey, 'failed', [], ['error' => $exception->getMessage(), 'input' => $data]);
+            return response()->json([
+                'message' => $exception->getMessage() ?: 'Unable to generate lesson note at this time. Any reserved credits have been refunded automatically.',
+            ], 422);
+        }
+
+        $noteData = $result['lesson_note'];
+        $formattedText = $this->formatLessonNoteAsText($noteData);
+        $period = $this->currentPeriodPayload($schoolId);
+
+        $note = LessonNote::query()->create([
+            'school_id' => $schoolId,
+            'created_by' => $auth->id,
+            'subject_id' => $subjectId,
+            'level_id' => $levelId,
+            'academic_session_id' => $data['academic_session_id'] ?? ($period['academic_session_id'] ?? null),
+            'term_id' => $data['term_id'] ?? ($period['term_id'] ?? null),
+            'subject' => $noteData['subject'] ?: $subjectName,
+            'class_name' => $noteData['class'] ?: $className,
+            'topic' => $noteData['topic'] ?: $data['topic'],
+            'title' => $noteData['title'] ?: ($subjectName . ' - ' . $data['topic']),
+            'content' => $noteData,
+            'status' => 'draft',
+        ]);
+
+        $this->logAiUsage($request, $featureKey, 'success', $result['usage'] ?? [], ['lesson_note_id' => $note->id], null, $creditCost);
+        $creditSummary = $credits->getCreditSummary($schoolId, $auth);
+
+        return response()->json([
+            'message' => 'Lesson note generated and saved successfully.',
+            'lesson_note' => $note,
+            'content' => $formattedText,
+            'data' => [
+                'id' => $note->id,
+                'title' => $note->title,
+                'subject' => $note->subject,
+                'class_name' => $note->class_name,
+                'topic' => $note->topic,
+                'content' => $formattedText,
+                'raw_content' => $noteData,
+                'created_at' => $note->created_at,
+            ],
+            'credits_remaining' => $creditSummary['remaining_credits'] ?? 0,
+        ], 201);
+    }
+
+    /**
+     * GET /api/teacher/ai/lesson-notes
+     * Returns saved lesson notes for this teacher.
+     */
+    public function listTeacherNotes(Request $request): JsonResponse
+    {
+        $auth = $request->user();
+        $this->authorizeTeacherOrAdmin($auth);
+        $schoolId = (int) ($auth->school_id ?? 0);
+
+        $query = LessonNote::query()
+            ->where('school_id', $schoolId)
+            ->whereNull('archived_at');
+
+        if ($this->isTeacher($auth)) {
+            $query->where('created_by', $auth->id);
+        }
+
+        if ($request->filled('subject')) {
+            $query->where('subject', 'like', '%' . $request->query('subject') . '%');
+        }
+
+        if ($request->filled('class_name')) {
+            $query->where('class_name', 'like', '%' . $request->query('class_name') . '%');
+        }
+
+        if ($request->filled('search')) {
+            $s = trim((string) $request->query('search'));
+            $query->where(function ($q) use ($s) {
+                $q->where('title', 'like', "%{$s}%")
+                    ->orWhere('topic', 'like', "%{$s}%")
+                    ->orWhere('subject', 'like', "%{$s}%")
+                    ->orWhere('class_name', 'like', "%{$s}%");
+            });
+        }
+
+        $notes = $query->latest()->paginate(50);
+
+        $notes->getCollection()->transform(function ($note) {
+            $raw = is_array($note->content) ? $note->content : (json_decode($note->content, true) ?: []);
+            $note->formatted_text = $this->formatLessonNoteAsText($raw);
+            return $note;
+        });
+
+        return response()->json([
+            'data' => $notes->items(),
+            'current_page' => $notes->currentPage(),
+            'last_page' => $notes->lastPage(),
+            'total' => $notes->total(),
+        ]);
+    }
+
+    /**
+     * GET /api/teacher/ai/lesson-notes/{note}
+     */
+    public function showTeacherNote(Request $request, LessonNote $note): JsonResponse
+    {
+        $this->authorizeLessonEditAccess($request, $note);
+        $raw = is_array($note->content) ? $note->content : (json_decode($note->content, true) ?: []);
+        $note->formatted_text = $this->formatLessonNoteAsText($raw);
+
+        return response()->json(['data' => $note]);
+    }
+
+    /**
+     * PUT /api/teacher/ai/lesson-notes/{note}
+     */
+    public function updateTeacherNote(Request $request, LessonNote $note): JsonResponse
+    {
+        $this->authorizeLessonEditAccess($request, $note);
+        $data = $request->validate([
+            'title' => 'nullable|string|max:180',
+            'topic' => 'nullable|string|max:180',
+            'content' => 'nullable',
+            'status' => 'nullable|in:draft,published',
+        ]);
+
+        if (array_key_exists('content', $data) && is_string($data['content'])) {
+            $contentArray = is_array($note->content) ? $note->content : [];
+            $contentArray['custom_notes'] = $data['content'];
+            $data['content'] = $contentArray;
+        }
+
+        $note->update($data);
+        $raw = is_array($note->content) ? $note->content : (json_decode($note->content, true) ?: []);
+        $note->formatted_text = $this->formatLessonNoteAsText($raw);
+
+        return response()->json(['message' => 'Lesson note updated successfully.', 'data' => $note]);
+    }
+
+    /**
+     * DELETE /api/teacher/ai/lesson-notes/{note}
+     */
+    public function deleteTeacherNote(Request $request, LessonNote $note): JsonResponse
+    {
+        $this->authorizeLessonEditAccess($request, $note);
+        $note->update([
+            'status' => 'archived',
+            'archived_at' => now(),
+        ]);
+
+        return response()->json(['message' => 'Lesson note deleted successfully.']);
+    }
+
+    /**
+     * Helper to render structured lesson note content as formatted markdown / plain text.
+     */
+    public function formatLessonNoteAsText(array $noteData): string
+    {
+        $lines = [];
+        if (! empty($noteData['title'])) {
+            $lines[] = "## " . $noteData['title'];
+            $lines[] = "";
+        }
+
+        if (! empty($noteData['subject']) || ! empty($noteData['class'])) {
+            $lines[] = "**Subject:** " . ($noteData['subject'] ?? '') . " | **Class:** " . ($noteData['class'] ?? '');
+            if (! empty($noteData['topic'])) {
+                $lines[] = "**Topic:** " . $noteData['topic'];
+            }
+            $lines[] = "";
+        }
+
+        if (! empty($noteData['sections']) && is_array($noteData['sections'])) {
+            foreach ($noteData['sections'] as $sec) {
+                if (is_array($sec)) {
+                    $heading = trim($sec['heading'] ?? 'Section');
+                    $body = trim($sec['body'] ?? '');
+                    if ($body !== '') {
+                        $lines[] = "### " . $heading;
+                        $lines[] = $body;
+                        $lines[] = "";
+                    }
+                }
+            }
+        }
+
+        if (! empty($noteData['examples']) && is_array($noteData['examples'])) {
+            $lines[] = "### Worked Examples";
+            foreach ($noteData['examples'] as $ex) {
+                $lines[] = "• " . trim($ex);
+            }
+            $lines[] = "";
+        }
+
+        if (! empty($noteData['board_notes']) && is_array($noteData['board_notes'])) {
+            $lines[] = "### Board Summary";
+            foreach ($noteData['board_notes'] as $bn) {
+                $lines[] = "• " . trim($bn);
+            }
+            $lines[] = "";
+        }
+
+        if (! empty($noteData['class_activity']) && is_array($noteData['class_activity'])) {
+            $lines[] = "### Class Activities";
+            foreach ($noteData['class_activity'] as $ca) {
+                $lines[] = "• " . trim($ca);
+            }
+            $lines[] = "";
+        }
+
+        if (! empty($noteData['summary']) && is_array($noteData['summary'])) {
+            $lines[] = "### Summary / Key Takeaways";
+            foreach ($noteData['summary'] as $sum) {
+                $lines[] = "• " . trim($sum);
+            }
+            $lines[] = "";
+        }
+
+        if (! empty($noteData['homework']) && is_array($noteData['homework'])) {
+            $lines[] = "### Evaluation & Homework";
+            foreach ($noteData['homework'] as $hw) {
+                $lines[] = "• " . trim($hw);
+            }
+            $lines[] = "";
+        }
+
+        if (! empty($noteData['quiz']) && is_array($noteData['quiz'])) {
+            $lines[] = "### Review Questions";
+            foreach ($noteData['quiz'] as $idx => $q) {
+                if (is_array($q)) {
+                    $lines[] = ($idx + 1) . ". " . ($q['question'] ?? '');
+                    if (! empty($q['answer'])) {
+                        $lines[] = "   *Answer:* " . $q['answer'];
+                    }
+                }
+            }
+            $lines[] = "";
+        }
+
+        return trim(implode("\n", $lines));
     }
 
     public function updateScheme(Request $request, LessonScheme $scheme): JsonResponse
@@ -603,7 +996,6 @@ class AiLessonPlanController extends Controller
             ->join('subjects as s', 's.id', '=', 'ts.subject_id')
             ->where('ts.teacher_id', (int) $auth->id)
             ->where('s.school_id', $schoolId)
-            ->whereNull('s.archived_at')
             ->pluck('ts.subject_id')
             ->filter()
             ->map(fn ($id) => (int) $id)

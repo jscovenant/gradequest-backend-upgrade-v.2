@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Department;
 use App\Models\Section;
 use App\Models\Subject;
+use App\Models\TeacherSubject;
 use App\Services\AcademicSetupArchiveService;
 use App\Services\Results\SubjectService;
 use Illuminate\Http\JsonResponse;
@@ -46,6 +47,18 @@ class SubjectController extends Controller
             })
             ->select('id', 'name', 'subject_id', 'department_id', 'section_id', 'class_id', 'archived_at', 'created_at')
             ->orderBy('name');
+
+        $user = Auth::user();
+        $userRole = strtolower((string) ($user->role ?? ''));
+        $isTeacher = in_array($userRole, ['teacher', 'class_teacher', 'subject_teacher'], true);
+        if ($isTeacher && ($request->boolean('for_cbt') || $request->boolean('assigned_only'))) {
+            $assignedIds = TeacherSubject::query()
+                ->where('teacher_id', (int) $user->id)
+                ->pluck('subject_id')
+                ->filter()
+                ->all();
+            $query->whereIn('id', ! empty($assignedIds) ? $assignedIds : [0]);
+        }
 
         $subjects = $query->get();
 
@@ -135,8 +148,19 @@ class SubjectController extends Controller
         return response()->json(['message' => 'Subjects successfully assigned to section']);
     }
 
+    private function findDuplicateSubjectInSection(int $schoolId, string $name, ?int $sectionId, ?int $ignoreId = null): ?Subject
+    {
+        return Subject::query()
+            ->where('school_id', $schoolId)
+            ->whereRaw('LOWER(TRIM(name)) = ?', [strtolower(trim($name))])
+            ->whereNull('archived_at')
+            ->when($sectionId, fn ($q) => $q->where('section_id', $sectionId), fn ($q) => $q->whereNull('section_id'))
+            ->when($ignoreId, fn ($q) => $q->where('id', '!=', $ignoreId))
+            ->first();
+    }
+
     /**
-     * Create a new Subject (Guarantees school-wide uniqueness & zero duplicate subjects).
+     * Create a new Subject (Unique per academic section in the school).
      */
     public function storeSubject(Request $request, $departmentId = null): JsonResponse
     {
@@ -149,22 +173,9 @@ class SubjectController extends Controller
 
         $schoolId = (int) Auth::user()->school_id;
         $name = trim((string) $request->name);
+        $sectionId = $request->filled('section_id') ? (int) $request->section_id : null;
 
-        // 1. School-wide duplicate check: Each subject should exist ONCE per school
-        $existingSubject = Subject::query()
-            ->where('school_id', $schoolId)
-            ->whereRaw('LOWER(TRIM(name)) = ?', [strtolower($name)])
-            ->whereNull('archived_at')
-            ->first();
-
-        if ($existingSubject) {
-            return response()->json([
-                'message' => "A subject named '{$existingSubject->name}' already exists in your school. You can allocate it to any class or department from the Subject Allocation tab without creating duplicates.",
-                'subject' => $existingSubject,
-            ], 422);
-        }
-
-        // 2. Resolve department if specified
+        // Resolve department if specified
         $deptIdInput = $request->input('department_id', $departmentId);
         $isGeneral = $request->boolean('is_general') || $this->isGeneralDepartment($deptIdInput);
         $resolvedDepartmentId = null;
@@ -176,8 +187,15 @@ class SubjectController extends Controller
             }
         }
 
-        // 3. Resolve section if specified
-        $sectionId = $request->filled('section_id') ? (int) $request->section_id : null;
+        // Section-scoped duplicate check (same subject name may exist in different sections, e.g. Primary vs Junior vs Senior)
+        $existingSubject = $this->findDuplicateSubjectInSection($schoolId, $name, $sectionId);
+
+        if ($existingSubject) {
+            return response()->json([
+                'message' => "A subject named '{$existingSubject->name}' already exists in this academic section. You can allocate it from Subject Allocation without creating duplicates.",
+                'subject' => $existingSubject,
+            ], 422);
+        }
 
         // 4. Generate clean subject code (e.g. MTH001, ENG002, SUB003)
         $cleanWord = preg_replace('/[^A-Za-z]/', '', $name);
@@ -227,17 +245,16 @@ class SubjectController extends Controller
             ->findOrFail($id);
 
         $name = trim((string) $request->name);
+        $targetSectionId = $request->has('section_id')
+            ? ($request->filled('section_id') ? (int) $request->section_id : null)
+            : ($subject->section_id ? (int) $subject->section_id : null);
 
-        // Check uniqueness on other active subjects in the school
-        $exists = Subject::where('school_id', $schoolId)
-            ->whereRaw('LOWER(TRIM(name)) = ?', [strtolower($name)])
-            ->where('id', '!=', $id)
-            ->whereNull('archived_at')
-            ->exists();
+        // Check uniqueness within target academic section on other active subjects in the school
+        $duplicate = $this->findDuplicateSubjectInSection($schoolId, $name, $targetSectionId, (int) $id);
 
-        if ($exists) {
+        if ($duplicate) {
             return response()->json([
-                'message' => "Another subject named '{$name}' already exists in your school.",
+                'message' => "Another subject named '{$name}' already exists in this academic section.",
             ], 422);
         }
 
@@ -300,14 +317,15 @@ class SubjectController extends Controller
             return response()->json(['message' => 'Archived subject not found'], 404);
         }
 
-        $exists = Subject::where('name', $subject->name)
-            ->where('school_id', $schoolId)
-            ->where('id', '!=', $subject->id)
-            ->whereNull('archived_at')
-            ->exists();
+        $exists = (bool) $this->findDuplicateSubjectInSection(
+            $schoolId,
+            (string) $subject->name,
+            $subject->section_id ? (int) $subject->section_id : null,
+            (int) $subject->id
+        );
 
         if ($exists) {
-            return response()->json(['message' => 'An active subject with this name already exists. Rename or merge it before restoring.'], 422);
+            return response()->json(['message' => 'An active subject with this name already exists in this section. Rename or merge it before restoring.'], 422);
         }
 
         $subject->forceFill(['archived_at' => null])->save();
@@ -441,38 +459,35 @@ class SubjectController extends Controller
                 continue;
             }
 
-            $existing = Subject::where('school_id', $schoolId)
-                ->whereRaw('LOWER(TRIM(name)) = ?', [strtolower($name)])
-                ->whereNull('archived_at')
-                ->first();
+            // Determine Section ID first so duplicate check is section-scoped
+            $secId = null;
+            if (isset($item['section_id']) && ! empty($item['section_id'])) {
+                $secId = (int) $item['section_id'];
+            } else {
+                $sectionTag = $item['section_tag'] ?? '';
+                if ($sectionTag === 'primary' && $primarySec) $secId = (int) $primarySec->id;
+                elseif ($sectionTag === 'junior' && $juniorSec) $secId = (int) $juniorSec->id;
+                elseif ($sectionTag === 'senior' && $seniorSec) $secId = (int) $seniorSec->id;
+            }
+
+            // Determine Department ID
+            $deptId = null;
+            if (isset($item['department_id']) && ! empty($item['department_id'])) {
+                $deptId = (int) $item['department_id'];
+            } else {
+                $deptTag = $item['dept_tag'] ?? '';
+                if ($deptTag === 'science' && $scienceDept) $deptId = (int) $scienceDept->id;
+                elseif ($deptTag === 'arts' && $artsDept) $deptId = (int) $artsDept->id;
+                elseif ($deptTag === 'commercial' && $commercialDept) $deptId = (int) $commercialDept->id;
+                elseif ($deptTag === 'vocational' && $vocationalDept) $deptId = (int) $vocationalDept->id;
+            }
+
+            $existing = $this->findDuplicateSubjectInSection($schoolId, $name, $secId);
 
             if ($existing) {
                 $existingCount++;
                 $processed[] = $existing;
                 continue;
-            }
-
-            // Determine Section ID
-            $secId = null;
-            if (isset($item['section_id']) && !empty($item['section_id'])) {
-                $secId = (int) $item['section_id'];
-            } else {
-                $sectionTag = $item['section_tag'] ?? '';
-                if ($sectionTag === 'primary' && $primarySec) $secId = $primarySec->id;
-                elseif ($sectionTag === 'junior' && $juniorSec) $secId = $juniorSec->id;
-                elseif ($sectionTag === 'senior' && $seniorSec) $secId = $seniorSec->id;
-            }
-
-            // Determine Department ID
-            $deptId = null;
-            if (isset($item['department_id']) && !empty($item['department_id'])) {
-                $deptId = (int) $item['department_id'];
-            } else {
-                $deptTag = $item['dept_tag'] ?? '';
-                if ($deptTag === 'science' && $scienceDept) $deptId = $scienceDept->id;
-                elseif ($deptTag === 'arts' && $artsDept) $deptId = $artsDept->id;
-                elseif ($deptTag === 'commercial' && $commercialDept) $deptId = $commercialDept->id;
-                elseif ($deptTag === 'vocational' && $vocationalDept) $deptId = $vocationalDept->id;
             }
 
             // Determine code

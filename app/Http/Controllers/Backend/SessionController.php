@@ -6,6 +6,7 @@ use Illuminate\Http\Request;
 use App\Models\AcademicSession;
 use App\Http\Controllers\Controller;
 use App\Services\AcademicSetupArchiveService;
+use App\Services\SchoolBillingService;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Log;
 
@@ -151,6 +152,12 @@ public function setCurrent($id)
         ->where('school_id', $auth->school_id)
         ->whereNull('archived_at')
         ->update(['is_current' => true]);
+
+    app(SchoolBillingService::class)->syncActivePeriodBilling(
+        (int) $auth->school_id,
+        $auth->id,
+        'session_activated'
+    );
 
     return response()->json([
         'message' => 'Current session updated successfully'

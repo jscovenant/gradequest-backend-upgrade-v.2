@@ -29,6 +29,30 @@ class CbtExam extends Model
         'pass_mark' => 'decimal:2',
     ];
 
+    protected $appends = [
+        'include_theory',
+        'theory_instructions',
+    ];
+
+    public function getIncludeTheoryAttribute(): bool
+    {
+        $settings = is_array($this->settings) ? $this->settings : [];
+        if (array_key_exists('include_theory', $settings)) {
+            return (bool) $settings['include_theory'];
+        }
+        if ($this->relationLoaded('questions')) {
+            return $this->questions->contains(fn ($q) => ($q->question_type ?? '') === 'theory');
+        }
+        return false;
+    }
+
+    public function getTheoryInstructionsAttribute(): ?string
+    {
+        $settings = is_array($this->settings) ? $this->settings : [];
+        $instructions = $settings['theory_instructions'] ?? null;
+        return is_string($instructions) && trim($instructions) !== '' ? trim($instructions) : null;
+    }
+
     public function school(): BelongsTo
     {
         return $this->belongsTo(SchoolSetting::class, 'school_id');
@@ -76,12 +100,12 @@ class CbtExam extends Model
 
     public function questionGroups(): HasMany
     {
-        return $this->hasMany(CbtQuestionGroup::class, 'exam_id')->orderBy('sort_order');
+        return $this->hasMany(CbtQuestionGroup::class, 'exam_id')->orderBy('sort_order')->orderBy('id');
     }
 
     public function questions(): HasMany
     {
-        return $this->hasMany(CbtQuestion::class, 'exam_id')->orderBy('sort_order');
+        return $this->hasMany(CbtQuestion::class, 'exam_id')->orderBy('sort_order')->orderBy('id');
     }
 
     public function attempts(): HasMany
@@ -91,6 +115,6 @@ class CbtExam extends Model
 
     public function schedules(): HasMany
     {
-        return $this->hasMany(CbtExamSchedule::class, 'exam_id')->orderBy('exam_date')->orderBy('starts_at');
+        return $this->hasMany(CbtExamSchedule::class, 'exam_id')->orderBy('exam_date')->orderBy('starts_at')->orderBy('id');
     }
 }

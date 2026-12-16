@@ -566,7 +566,11 @@ class SubscriptionGate
 
     private function isSchoolAdmin(User $user): bool
     {
-        return strtolower(trim((string) $user->role)) === 'admin';
+        $role = strtolower(str_replace([' ', '-'], '_', trim((string) $user->role)));
+        $norm = User::normalizeRole($user->role);
+
+        return in_array($role, ['admin', 'owner', 'proprietor', 'school_owner', 'school_admin', 'principal', 'operator', 'school_operator', 'super_admin', 'superadmin'], true)
+            || in_array($norm, ['proprietor', 'principal', 'operator', 'super_admin'], true);
     }
 
     private function isPlatformUser(User $user): bool

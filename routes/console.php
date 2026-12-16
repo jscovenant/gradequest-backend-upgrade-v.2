@@ -73,6 +73,18 @@ Schedule::command('sales:payouts-reconcile')
     ->withoutOverlapping();
 
 
+Schedule::command('notifications:send-birthdays')
+    ->dailyAt('07:30')
+    ->timezone('Africa/Lagos')
+    ->name('daily-birthday-push-notifications')
+    ->withoutOverlapping();
+
+Schedule::command('fee-invoices:remind')
+    ->dailyAt('08:30')
+    ->timezone('Africa/Lagos')
+    ->name('daily-fee-invoice-reminders')
+    ->withoutOverlapping();
+
 Schedule::call(function () {
     SchoolSetting::where('whatsapp_monthly_limit', '>', 0)
         ->update([

@@ -155,6 +155,25 @@ class MonnifyService
 
         if (! $response->successful() || ! $response->json('requestSuccessful')) {
             $errorMsg = $response->json('responseMessage') ?? 'Failed to register subaccount on Monnify.';
+
+            // Auto-recovery: If subaccount already exists on Monnify, fetch existing subaccounts and match
+            if (str_contains(strtolower($errorMsg), 'already exists')) {
+                try {
+                    $existingRes = Http::withToken($token)->get("{$this->baseUrl}/api/v1/sub-accounts");
+                    if ($existingRes->successful()) {
+                        $list = $existingRes->json('responseBody') ?: [];
+                        foreach ($list as $item) {
+                            if (($item['accountNumber'] ?? '') === trim($accountNumber)) {
+                                Log::info('Resolved existing Monnify subaccount code', ['account' => $accountNumber, 'code' => $item['subAccountCode']]);
+                                return (string) $item['subAccountCode'];
+                            }
+                        }
+                    }
+                } catch (\Throwable $subFetchErr) {
+                    Log::warning('Error fetching existing Monnify subaccounts: ' . $subFetchErr->getMessage());
+                }
+            }
+
             Log::error('Monnify Subaccount Creation Error', [
                 'status' => $response->status(),
                 'body' => $response->body(),
@@ -172,6 +191,152 @@ class MonnifyService
         }
 
         return $subaccountCode;
+    }
+
+    /**
+     * Generate a dynamic or dedicated Monnify Virtual Account for fee payment.
+     * Displays branded account name: [Company Prefix] / [School Name] - [Child Name]
+     */
+    public function generateVirtualAccount(array $params): array
+    {
+        $token = $this->getAccessToken();
+        $prefix = (string) config('services.monnify.account_prefix', env('MONNIFY_ACCOUNT_PREFIX', config('app.name', 'SchoolProfit')));
+        $schoolName = trim((string) ($params['school_name'] ?? 'School'));
+        $studentName = trim((string) ($params['student_name'] ?? 'Student'));
+        $accountName = "{$prefix} / {$schoolName} - {$studentName}";
+        $reference = (string) ($params['reference'] ?? ('gq_mon_' . uniqid()));
+        $amount = round((float) ($params['amount'] ?? 0), 2);
+        $email = trim((string) ($params['email'] ?? 'parent@schoolprofit.ng'));
+        $subaccountCode = $params['subaccount_code'] ?? null;
+        $splitPercentage = (float) ($params['split_percentage'] ?? 100.0);
+
+        // Also initialize transaction to get a complementary checkout URL for card / USSD
+        $checkoutUrl = null;
+        $transactionReference = null;
+        try {
+            $initTx = $this->initializeTransaction([
+                'amount' => $amount,
+                'customer_name' => mb_substr($accountName, 0, 100),
+                'customer_email' => $email,
+                'payment_reference' => $reference,
+                'payment_description' => "Tuition payment for {$studentName}",
+                'redirect_url' => $params['callback_url'] ?? url('/pay-fees'),
+                'subaccount_code' => $subaccountCode,
+                'split_percentage' => $splitPercentage,
+            ]);
+            $checkoutUrl = $initTx['checkout_url'] ?? null;
+            $transactionReference = $initTx['transaction_reference'] ?? null;
+        } catch (\Throwable $initErr) {
+            Log::warning('Monnify initTransaction error during virtual account generation: ' . $initErr->getMessage());
+        }
+
+        // 1. Primary: Reserved Account API (Multi-bank virtual account with subaccount split config)
+        try {
+            $reservedPayload = [
+                'accountReference' => $reference,
+                'accountName' => mb_substr($accountName, 0, 100),
+                'currencyCode' => 'NGN',
+                'contractCode' => $this->contractCode,
+                'customerEmail' => $email,
+                'customerName' => mb_substr($studentName, 0, 100),
+                'getAllAvailableBanks' => true,
+            ];
+
+            if (! empty($subaccountCode)) {
+                $reservedPayload['incomeSplitConfig'] = [
+                    [
+                        'subAccountCode' => $subaccountCode,
+                        'feePercentage' => 0,
+                        'splitPercentage' => $splitPercentage,
+                    ],
+                ];
+            }
+
+            $response = Http::withToken($token)
+                ->timeout(20)
+                ->post("{$this->baseUrl}/api/v2/bank-transfer/reserved-accounts", $reservedPayload);
+
+            if ($response->successful() && $response->json('requestSuccessful')) {
+                $body = $response->json('responseBody') ?? [];
+                $accounts = $body['accounts'] ?? [];
+
+                if (! empty($accounts)) {
+                    $first = $accounts[0];
+                    $allAccounts = array_map(function ($acc) use ($accountName) {
+                        return [
+                            'bank_name' => $acc['bankName'] ?? 'Partner Bank',
+                            'bank_code' => $acc['bankCode'] ?? '',
+                            'account_number' => (string) ($acc['accountNumber'] ?? ''),
+                            'account_name' => $acc['accountName'] ?: $accountName,
+                        ];
+                    }, $accounts);
+
+                    return [
+                        'status' => true,
+                        'gateway' => 'monnify',
+                        'account_number' => (string) ($first['accountNumber'] ?? ''),
+                        'bank_name' => (string) ($first['bankName'] ?? 'Wema Bank'),
+                        'bank_code' => (string) ($first['bankCode'] ?? ''),
+                        'account_name' => $accountName,
+                        'reference' => $reference,
+                        'transaction_reference' => $transactionReference,
+                        'reservation_reference' => $body['reservationReference'] ?? null,
+                        'amount' => $amount,
+                        'expires_at' => now()->addHours(24)->toIso8601String(),
+                        'all_accounts' => $allAccounts,
+                        'checkout_url' => $checkoutUrl,
+                        'raw_response' => $body,
+                    ];
+                }
+            }
+        } catch (\Throwable $resErr) {
+            Log::warning('Monnify reserved accounts API warning: ' . $resErr->getMessage());
+        }
+
+        // 2. Fallback: Dynamic Virtual Account via init-payment if transactionReference is available
+        if ($transactionReference) {
+            try {
+                $initPayRes = Http::withToken($token)
+                    ->timeout(15)
+                    ->post("{$this->baseUrl}/api/v1/merchant/bank-transfer/init-payment", [
+                        'transactionReference' => $transactionReference,
+                        'bankCode' => '035',
+                    ]);
+
+                if ($initPayRes->successful() && $initPayRes->json('requestSuccessful')) {
+                    $resBody = $initPayRes->json('responseBody') ?? [];
+                    if (! empty($resBody['accountNumber'])) {
+                        return [
+                            'status' => true,
+                            'gateway' => 'monnify',
+                            'account_number' => (string) $resBody['accountNumber'],
+                            'bank_name' => (string) ($resBody['bankName'] ?? 'Sterling Bank'),
+                            'bank_code' => (string) ($resBody['bankCode'] ?? '232'),
+                            'account_name' => $accountName,
+                            'reference' => $reference,
+                            'transaction_reference' => $transactionReference,
+                            'amount' => $amount,
+                            'expires_at' => $resBody['expiresOn'] ?? now()->addMinutes(40)->toIso8601String(),
+                            'ussd_code' => $resBody['ussdPayment'] ?? null,
+                            'all_accounts' => [
+                                [
+                                    'bank_name' => $resBody['bankName'] ?? 'Sterling Bank',
+                                    'bank_code' => $resBody['bankCode'] ?? '232',
+                                    'account_number' => (string) $resBody['accountNumber'],
+                                    'account_name' => $accountName,
+                                ],
+                            ],
+                            'checkout_url' => $checkoutUrl,
+                            'raw_response' => $resBody,
+                        ];
+                    }
+                }
+            } catch (\Throwable $dynErr) {
+                Log::warning('Monnify dynamic init-payment fallback error: ' . $dynErr->getMessage());
+            }
+        }
+
+        throw new RuntimeException('Unable to generate Monnify virtual account at this time.');
     }
 
     /**
@@ -238,36 +403,87 @@ class MonnifyService
 
     /**
      * Query transaction status on Monnify.
+     * Checks both standard transaction query and reserved account transactions.
      */
     public function verifyTransaction(string $paymentReference): array
     {
         $token = $this->getAccessToken();
 
-        $response = Http::withToken($token)
-            ->get("{$this->baseUrl}/api/v1/merchant/transactions/query", [
-                'paymentReference' => $paymentReference,
-            ]);
+        // 1. Primary: Merchant transaction query by paymentReference
+        try {
+            $response = Http::withToken($token)
+                ->timeout(15)
+                ->get("{$this->baseUrl}/api/v1/merchant/transactions/query", [
+                    'paymentReference' => $paymentReference,
+                ]);
 
-        if (! $response->successful() || ! $response->json('requestSuccessful')) {
-            $errorMsg = $response->json('responseMessage') ?? 'Could not verify transaction on Monnify.';
-            Log::warning('Monnify Verify Query Error', ['reference' => $paymentReference, 'body' => $response->body()]);
-            throw new RuntimeException("Monnify verification error: {$errorMsg}");
+            if ($response->successful() && $response->json('requestSuccessful')) {
+                $data = $response->json('responseBody') ?? [];
+                $paymentStatus = strtoupper((string) ($data['paymentStatus'] ?? 'PENDING'));
+
+                if ($paymentStatus === 'PAID') {
+                    return [
+                        'is_paid' => true,
+                        'status' => 'paid',
+                        'payment_reference' => $data['paymentReference'] ?? $paymentReference,
+                        'transaction_reference' => $data['transactionReference'] ?? null,
+                        'amount_paid' => (float) ($data['amountPaid'] ?? 0),
+                        'total_payable' => (float) ($data['totalPayable'] ?? 0),
+                        'settlement_amount' => (float) ($data['settlementAmount'] ?? 0),
+                        'payment_method' => $data['paymentMethod'] ?? 'ACCOUNT_TRANSFER',
+                        'paid_on' => $data['paidOn'] ?? null,
+                        'raw_response' => $data,
+                    ];
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::info("Monnify merchant transaction query note for {$paymentReference}: " . $e->getMessage());
         }
 
-        $data = $response->json('responseBody');
-        $paymentStatus = strtoupper((string) ($data['paymentStatus'] ?? 'PENDING'));
+        // 2. Secondary: Query Reserved Account transactions by accountReference
+        try {
+            $resTxResponse = Http::withToken($token)
+                ->timeout(15)
+                ->get("{$this->baseUrl}/api/v1/bank-transfer/reserved-accounts/transactions", [
+                    'accountReference' => $paymentReference,
+                ]);
+
+            if ($resTxResponse->successful() && $resTxResponse->json('requestSuccessful')) {
+                $content = $resTxResponse->json('responseBody.content') ?: [];
+                if (! empty($content)) {
+                    $latest = $content[0];
+                    $resStatus = strtoupper((string) ($latest['paymentStatus'] ?? 'PAID'));
+                    if (in_array($resStatus, ['PAID', 'SUCCESS', 'COMPLETED'])) {
+                        return [
+                            'is_paid' => true,
+                            'status' => 'paid',
+                            'payment_reference' => $paymentReference,
+                            'transaction_reference' => $latest['transactionReference'] ?? null,
+                            'amount_paid' => (float) ($latest['amountPaid'] ?? $latest['amount'] ?? 0),
+                            'total_payable' => (float) ($latest['totalPayable'] ?? $latest['amount'] ?? 0),
+                            'settlement_amount' => (float) ($latest['settlementAmount'] ?? $latest['amount'] ?? 0),
+                            'payment_method' => 'ACCOUNT_TRANSFER',
+                            'paid_on' => $latest['paidOn'] ?? $latest['createdOn'] ?? null,
+                            'raw_response' => $latest,
+                        ];
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::info("Monnify reserved transactions query note for {$paymentReference}: " . $e->getMessage());
+        }
 
         return [
-            'is_paid' => $paymentStatus === 'PAID',
-            'status' => strtolower($paymentStatus),
-            'payment_reference' => $data['paymentReference'] ?? $paymentReference,
-            'transaction_reference' => $data['transactionReference'] ?? null,
-            'amount_paid' => (float) ($data['amountPaid'] ?? 0),
-            'total_payable' => (float) ($data['totalPayable'] ?? 0),
-            'settlement_amount' => (float) ($data['settlementAmount'] ?? 0),
-            'payment_method' => $data['paymentMethod'] ?? 'ACCOUNT_TRANSFER',
-            'paid_on' => $data['paidOn'] ?? null,
-            'raw_response' => $data,
+            'is_paid' => false,
+            'status' => 'pending',
+            'payment_reference' => $paymentReference,
+            'transaction_reference' => null,
+            'amount_paid' => 0,
+            'total_payable' => 0,
+            'settlement_amount' => 0,
+            'payment_method' => 'ACCOUNT_TRANSFER',
+            'paid_on' => null,
+            'raw_response' => [],
         ];
     }
 

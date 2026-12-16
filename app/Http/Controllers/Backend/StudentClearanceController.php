@@ -23,8 +23,29 @@ class StudentClearanceController extends Controller
     {
     }
 
+    private function authorizeWalletClearanceAccess(Request $request): void
+    {
+        $user = $request->user();
+        abort_unless(
+            $user && $user->canPayStudentPlatformFeeViaWallet(),
+            403,
+            'Only School Proprietors, Admins, or authorized School Operators can pay or view student platform fee clearance.'
+        );
+    }
+
+    private function authorizeOnlineClearanceAccess(Request $request): void
+    {
+        $user = $request->user();
+        abort_unless(
+            $user && $user->isBillingProprietor(),
+            403,
+            'School operators can only pay student platform fees using the school wallet. Please use School Wallet or ask the School Proprietor / Admin for online payments.'
+        );
+    }
+
     public function summary(Request $request): JsonResponse
     {
+        $this->authorizeWalletClearanceAccess($request);
         $schoolId = (int) $request->user()->school_id;
         $sessionId = $request->query('session_id') ? (int) $request->query('session_id') : null;
         $termId = $request->query('term_id') ? (int) $request->query('term_id') : null;
@@ -36,6 +57,7 @@ class StudentClearanceController extends Controller
 
     public function studentsList(Request $request): JsonResponse
     {
+        $this->authorizeWalletClearanceAccess($request);
         $schoolId = (int) $request->user()->school_id;
         $sessionId = $request->query('session_id') ? (int) $request->query('session_id') : null;
         $termId = $request->query('term_id') ? (int) $request->query('term_id') : null;
@@ -61,6 +83,7 @@ class StudentClearanceController extends Controller
 
     public function unpaidStudentIds(Request $request): JsonResponse
     {
+        $this->authorizeWalletClearanceAccess($request);
         $schoolId = (int) $request->user()->school_id;
         [$currentSession, $currentTerm] = $this->billing->currentPeriod($schoolId);
         $sessionId = (int) ($request->query('session_id') ?: $currentSession?->id);
@@ -86,6 +109,7 @@ class StudentClearanceController extends Controller
 
     public function clearSelected(Request $request): JsonResponse
     {
+        $this->authorizeWalletClearanceAccess($request);
         $validated = $request->validate([
             'student_ids'     => 'required|array|min:1',
             'student_ids.*'   => 'required|integer',
@@ -118,6 +142,7 @@ class StudentClearanceController extends Controller
 
     public function clearStudent(Request $request): JsonResponse
     {
+        $this->authorizeWalletClearanceAccess($request);
         $validated = $request->validate([
             'student_id' => 'required|integer',
             'session_id' => 'required|integer',
@@ -147,6 +172,7 @@ class StudentClearanceController extends Controller
 
     public function clearClass(Request $request): JsonResponse
     {
+        $this->authorizeWalletClearanceAccess($request);
         $validated = $request->validate([
             'class_id'   => 'required|integer',
             'session_id' => 'required|integer',
@@ -176,6 +202,7 @@ class StudentClearanceController extends Controller
 
     public function clearSchoolTerm(Request $request): JsonResponse
     {
+        $this->authorizeWalletClearanceAccess($request);
         $validated = $request->validate([
             'session_id' => 'required|integer',
             'term_id'    => 'required|integer',
@@ -203,6 +230,7 @@ class StudentClearanceController extends Controller
 
     public function clearSchoolSession(Request $request): JsonResponse
     {
+        $this->authorizeWalletClearanceAccess($request);
         $validated = $request->validate([
             'session_id' => 'required|integer',
         ]);
@@ -231,6 +259,7 @@ class StudentClearanceController extends Controller
      */
     public function initiatePaystackClearance(Request $request): JsonResponse
     {
+        $this->authorizeOnlineClearanceAccess($request);
         $validated = $request->validate([
             'type'            => 'required|in:selected,single,term,session,all',
             'session_id'      => 'required|integer',
@@ -386,12 +415,21 @@ class StudentClearanceController extends Controller
 
             $reference = 'SP_CLR_' . strtoupper(Str::random(14));
 
-            $origin = $validated['callback_url']
-                ?: $request->header('origin')
-                ?: ($request->header('referer') ? rtrim(parse_url($request->header('referer'), PHP_URL_SCHEME) . '://' . parse_url($request->header('referer'), PHP_URL_HOST), '/') : null)
-                ?: rtrim((string) (config('app.frontend_url') ?: 'https://schoolprofit.ng'), '/');
+            $rawCallback = !empty($validated['callback_url']) ? trim($validated['callback_url']) : null;
 
-            $callbackUrl = rtrim($origin, '/') . '/billing?reference=' . $reference;
+            if ($rawCallback) {
+                // Attach reference cleanly without duplicating path components like /billing
+                $separator = str_contains($rawCallback, '?') ? '&' : '?';
+                $callbackUrl = $rawCallback . $separator . 'reference=' . urlencode($reference);
+            } else {
+                $origin = $request->header('origin')
+                    ?: ($request->header('referer') ? rtrim(parse_url($request->header('referer'), PHP_URL_SCHEME) . '://' . parse_url($request->header('referer'), PHP_URL_HOST), '/') : null)
+                    ?: rtrim((string) (config('app.frontend_url') ?: 'https://schoolprofit.ng'), '/');
+
+                // Strip any existing /billing or trailing slash to prevent /billing/billing
+                $origin = preg_replace('#/billing/?$#i', '', rtrim($origin, '/'));
+                $callbackUrl = $origin . '/billing?reference=' . urlencode($reference);
+            }
 
             $paystackSecret = trim((string) config('services.paystack.secret'));
             if (empty($paystackSecret)) {
@@ -400,6 +438,9 @@ class StudentClearanceController extends Controller
                     'message' => 'Paystack secret key is not configured on the server.',
                 ], 422);
             }
+
+            $clientPlatform = $request->header('x-client-platform')
+                ?: ($rawCallback && (str_contains($rawCallback, 'mobile') || str_contains($rawCallback, 'schoolprofit://')) ? 'mobile' : 'web');
 
             $metadata = [
                 'source' => 'student_clearance_paystack',
@@ -415,6 +456,7 @@ class StudentClearanceController extends Controller
                 'arrears_slots_count' => $arrearsSlotsCount,
                 'fee_per_student' => $feePerStudent,
                 'total_fee' => $totalFee,
+                'client_platform' => $clientPlatform,
             ];
 
             $response = Http::withToken($paystackSecret)
@@ -476,18 +518,42 @@ class StudentClearanceController extends Controller
      */
     public function verifyPaystackClearance(Request $request, string $reference): JsonResponse
     {
+        $this->authorizeOnlineClearanceAccess($request);
         $schoolId = (int) $request->user()->school_id;
         $actorId = (int) $request->user()->id;
+        $school = SchoolSetting::find($schoolId);
 
         $payment = GradiosEduInvoicePayment::where('reference', $reference)
             ->where('school_id', $schoolId)
             ->first();
 
         if ($payment && $payment->status === 'successful') {
+            $meta = is_array($payment->paystack_response) ? $payment->paystack_response : [];
+            $metaData = $meta['metadata'] ?? $meta;
+            $studentIds = (array) ($metaData['student_ids'] ?? []);
+            $students = User::where('school_id', $schoolId)
+                ->whereIn('id', $studentIds)
+                ->get(['id', 'firstname', 'surname', 'reg_no']);
+
             return response()->json([
                 'success' => true,
+                'already_verified' => true,
                 'message' => 'Payment has already been verified and student clearance applied.',
-                'payment' => $payment,
+                'cleared_students_count' => count($studentIds),
+                'cleared_slots' => (int) ($metaData['slot_count'] ?? count($studentIds)),
+                'total_fee' => (float) $payment->amount,
+                'payment' => [
+                    'id' => $payment->id,
+                    'reference' => $payment->reference,
+                    'amount' => (float) $payment->amount,
+                    'status' => 'successful',
+                    'channel' => $payment->channel ?? 'paystack',
+                    'paid_at' => $payment->paid_at ? $payment->paid_at->toIso8601String() : ($payment->updated_at?->toIso8601String() ?? now()->toIso8601String()),
+                    'school_id' => $schoolId,
+                    'school_name' => $school?->school_name ?? $school?->name ?? 'School',
+                    'cleared_students_count' => count($studentIds),
+                    'students' => $students,
+                ],
             ]);
         }
 
@@ -558,12 +624,26 @@ class StudentClearanceController extends Controller
                 ]);
             }
 
+            $students = $result['cleared_students'] ?? User::where('school_id', $schoolId)->whereIn('id', $studentIds)->get(['id', 'firstname', 'surname', 'reg_no']);
+
             return response()->json([
                 'success' => true,
                 'message' => $result['message'] ?? 'Payment verified successfully and clearance applied.',
-                'cleared_students_count' => $result['cleared_students_count'] ?? 0,
+                'cleared_students_count' => $result['cleared_students_count'] ?? count($studentIds),
                 'cleared_slots' => $result['cleared_slots'] ?? 0,
-                'total_fee' => $result['total_fee'] ?? 0,
+                'total_fee' => (float) ($result['total_fee'] ?? $payment?->amount ?? 0),
+                'payment' => [
+                    'id' => $payment?->id,
+                    'reference' => $reference,
+                    'amount' => (float) ($result['total_fee'] ?? $payment?->amount ?? 0),
+                    'status' => 'successful',
+                    'channel' => $data['channel'] ?? 'paystack',
+                    'paid_at' => now()->toIso8601String(),
+                    'school_id' => $schoolId,
+                    'school_name' => $school?->school_name ?? $school?->name ?? 'School',
+                    'cleared_students_count' => $result['cleared_students_count'] ?? count($studentIds),
+                    'students' => $students,
+                ],
             ]);
         } catch (\Throwable $e) {
             Log::error('verifyPaystackClearance error: ' . $e->getMessage());
@@ -576,6 +656,7 @@ class StudentClearanceController extends Controller
 
     public function initiateOnlineClearance(Request $request): JsonResponse
     {
+        $this->authorizeOnlineClearanceAccess($request);
         $validated = $request->validate([
             'type'            => 'required|in:selected,single,term,session,all',
             'session_id'      => 'required|integer',
@@ -799,6 +880,7 @@ class StudentClearanceController extends Controller
      */
     public function verifyWemaClearance(Request $request, string $reference): JsonResponse
     {
+        $this->authorizeOnlineClearanceAccess($request);
         $schoolId = (int) $request->user()->school_id;
         $actorId = (int) $request->user()->id;
         $cleanRef = trim($reference);
@@ -816,12 +898,28 @@ class StudentClearanceController extends Controller
             }
 
             if ($payment->status === 'successful') {
+                $school = SchoolSetting::find($schoolId);
+                $studentIds = (array) ($payment->paystack_response['metadata']['student_ids'] ?? []);
+                $students = User::where('school_id', $schoolId)->whereIn('id', $studentIds)->get(['id', 'firstname', 'surname', 'reg_no']);
+
                 return response()->json([
                     'success' => true,
                     'message' => 'Payment already verified and clearance activated.',
                     'already_verified' => true,
-                    'cleared_students_count' => count($payment->paystack_response['metadata']['student_ids'] ?? []),
+                    'cleared_students_count' => count($studentIds),
                     'total_fee' => (float) $payment->amount,
+                    'payment' => [
+                        'id' => $payment->id,
+                        'reference' => $cleanRef,
+                        'amount' => (float) $payment->amount,
+                        'status' => 'successful',
+                        'channel' => 'wema_virtual_account',
+                        'paid_at' => $payment->paid_at ? $payment->paid_at->toIso8601String() : ($payment->updated_at?->toIso8601String() ?? now()->toIso8601String()),
+                        'school_id' => $schoolId,
+                        'school_name' => $school?->school_name ?? $school?->name ?? 'School',
+                        'cleared_students_count' => count($studentIds),
+                        'students' => $students,
+                    ],
                 ]);
             }
 
@@ -872,12 +970,27 @@ class StudentClearanceController extends Controller
                 ),
             ]);
 
+            $school = SchoolSetting::find($schoolId);
+            $students = $result['cleared_students'] ?? User::where('school_id', $schoolId)->whereIn('id', $studentIds)->get(['id', 'firstname', 'surname', 'reg_no']);
+
             return response()->json([
                 'success' => true,
                 'message' => $result['message'] ?? 'Payment verified successfully and student clearance activated.',
                 'cleared_students_count' => $result['cleared_students_count'] ?? count($studentIds),
                 'cleared_slots' => $result['cleared_slots'] ?? 1,
                 'total_fee' => (float) ($result['total_fee'] ?? $payment->amount),
+                'payment' => [
+                    'id' => $payment->id,
+                    'reference' => $cleanRef,
+                    'amount' => (float) ($result['total_fee'] ?? $payment->amount),
+                    'status' => 'successful',
+                    'channel' => 'wema_virtual_account',
+                    'paid_at' => now()->toIso8601String(),
+                    'school_id' => $schoolId,
+                    'school_name' => $school?->school_name ?? $school?->name ?? 'School',
+                    'cleared_students_count' => count($studentIds),
+                    'students' => $students,
+                ],
             ]);
         } catch (\Throwable $e) {
             Log::error('verifyWemaClearance error: ' . $e->getMessage());
@@ -890,10 +1003,101 @@ class StudentClearanceController extends Controller
 
     public function studentStatus(Request $request, int $studentId): JsonResponse
     {
+        $this->authorizeWalletClearanceAccess($request);
         $schoolId = (int) $request->user()->school_id;
         $clearance = $this->billing->studentAcademicClearanceStatus($schoolId, $studentId);
 
         return response()->json($clearance);
+    }
+
+    /**
+     * Public payment confirmation lookup and auto-verification.
+     * Allows mobile app or web confirmation page to verify without requiring an active Sanctum token in the browser.
+     */
+    public function publicPaymentConfirmation(Request $request, string $reference): JsonResponse
+    {
+        $cleanRef = trim($reference);
+        if (empty($cleanRef)) {
+            return response()->json(['success' => false, 'message' => 'Reference is required.'], 400);
+        }
+
+        $payment = GradiosEduInvoicePayment::where('reference', $cleanRef)->first();
+        if (!$payment) {
+            return response()->json(['success' => false, 'message' => 'Transaction reference not found.'], 404);
+        }
+
+        $school = SchoolSetting::find($payment->school_id);
+        $schoolName = $school?->school_name ?? $school?->name ?? 'School';
+
+        // If still pending and channel is Paystack, attempt backend verification via Paystack API
+        if ($payment->status !== 'successful' && ($payment->channel === 'paystack' || str_starts_with($cleanRef, 'SP_CLR_'))) {
+            $paystackSecret = trim((string) config('services.paystack.secret'));
+            if (!empty($paystackSecret)) {
+                try {
+                    $response = Http::withToken($paystackSecret)
+                        ->timeout(20)
+                        ->get("https://api.paystack.co/transaction/verify/{$cleanRef}");
+
+                    if ($response->successful() && $response->json('status') && ($response->json('data.status') === 'success')) {
+                        $data = $response->json('data');
+                        $metadata = $data['metadata'] ?? [];
+                        $schoolId = (int) ($metadata['school_id'] ?? $payment->school_id);
+                        $type = (string) ($metadata['type'] ?? 'selected');
+                        $studentIds = (array) ($metadata['student_ids'] ?? []);
+                        $sessionId = (int) ($metadata['session_id'] ?? 0);
+                        $termId = isset($metadata['term_id']) ? (int) $metadata['term_id'] : null;
+                        $isFullSession = (bool) ($metadata['is_full_session'] ?? false);
+                        $actorId = (int) ($metadata['user_id'] ?? $payment->user_id ?? 1);
+
+                        $result = $this->billing->applyOnlineClearance(
+                            $schoolId,
+                            $type,
+                            $studentIds,
+                            $sessionId,
+                            $termId,
+                            $isFullSession,
+                            $cleanRef,
+                            'paystack',
+                            $actorId,
+                            $data
+                        );
+
+                        $payment->update([
+                            'status' => 'successful',
+                            'channel' => $data['channel'] ?? 'paystack',
+                            'card_type' => $data['authorization']['card_type'] ?? null,
+                            'last4' => $data['authorization']['last4'] ?? null,
+                            'paystack_id' => $data['id'] ?? null,
+                            'paystack_response' => $data,
+                            'paid_at' => now(),
+                        ]);
+                    }
+                } catch (\Throwable $e) {
+                    Log::warning("Public confirmation live verify exception for {$cleanRef}: " . $e->getMessage());
+                }
+            }
+        }
+
+        $meta = is_array($payment->paystack_response) ? $payment->paystack_response : [];
+        $metaData = $meta['metadata'] ?? $meta;
+        $studentIds = (array) ($metaData['student_ids'] ?? []);
+        $students = User::where('school_id', $payment->school_id)
+            ->whereIn('id', $studentIds)
+            ->get(['id', 'firstname', 'surname', 'reg_no']);
+
+        return response()->json([
+            'success' => $payment->status === 'successful',
+            'status' => $payment->status,
+            'reference' => $payment->reference,
+            'amount' => (float) $payment->amount,
+            'channel' => $payment->channel,
+            'school_name' => $schoolName,
+            'paid_at' => $payment->paid_at ? $payment->paid_at->toIso8601String() : ($payment->updated_at?->toIso8601String() ?? now()->toIso8601String()),
+            'cleared_students_count' => count($studentIds),
+            'students' => $students,
+            'client_platform' => $metaData['client_platform'] ?? 'web',
+            'message' => $payment->status === 'successful' ? 'Platform fee payment confirmed successfully.' : 'Payment is still being processed.',
+        ]);
     }
 }
 

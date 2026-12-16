@@ -52,6 +52,7 @@ class PublicFeePaymentController extends Controller
 
         return response()->json([
             'school' => $this->schoolPayload($admin),
+            'online_payment_enabled' => (bool) ($admin->school?->online_payment_enabled ?? true),
         ]);
     }
 
@@ -95,7 +96,15 @@ class PublicFeePaymentController extends Controller
             return response()->json(['message' => 'School code not found.'], 404);
         }
 
-        $student = $this->resolveStudent($admin->school_id, $data['student_reg_no']);
+                $school = $admin->school ?? \App\Models\SchoolSetting::find($admin->school_id);
+        if ($school && ! ($school->online_payment_enabled ?? true)) {
+            return response()->json([
+                'message' => 'Online fee payment is currently disabled for this school. Please contact the school administration or make payment directly to the school bank account.',
+                'online_payment_enabled' => false,
+            ], 403);
+        }
+
+$student = $this->resolveStudent($admin->school_id, $data['student_reg_no']);
 
         if (! $student) {
             return response()->json(['message' => 'Student admission number was not found for this school.'], 404);
@@ -114,8 +123,15 @@ class PublicFeePaymentController extends Controller
             return $fee->session_id == $session?->id && $fee->term_id == $term?->id;
         }) ?: $outstanding->first();
 
-        $totalTermAmount = (float) ($currentTermFee?->total_amount ?? $totalBalance);
-        $totalTermPaid = (float) ($currentTermFee?->amount_paid ?? 0);
+        $agg = $this->feeAccessPolicyService->studentTermFeeAggregates(
+            (int) $admin->school_id,
+            (int) $student->id,
+            $currentTermFee?->session_id ? (int) $currentTermFee->session_id : null,
+            $currentTermFee?->term_id ? (int) $currentTermFee->term_id : null
+        );
+        $totalTermAmount = $agg['total_amount'] > 0 ? $agg['total_amount'] : (float) $outstanding->sum('total_amount');
+        $totalTermPaid = $agg['total_amount'] > 0 ? $agg['amount_paid'] : (float) $outstanding->sum('amount_paid');
+        $effectiveTermBalance = $agg['total_amount'] > 0 ? $agg['balance'] : $totalBalance;
 
         $fullDiscount = $this->feeAccessPolicyService->calculateFullPaymentDiscount(
             $admin->school_id,
@@ -133,26 +149,24 @@ class PublicFeePaymentController extends Controller
             ], 422);
         }
 
-        $installmentPlan = $this->feeAccessPolicyService->calculateInstallmentPlan(
+        $violation = $this->feeAccessPolicyService->assertInstallmentPaymentAllowed(
             $admin->school_id,
             $totalTermAmount,
             $totalTermPaid,
-            $totalBalance
+            $effectiveTermBalance,
+            $amount
         );
 
-        if (! $isDiscountedFull && $installmentPlan['enabled'] && $amount < $installmentPlan['min_payable_now']) {
-            return response()->json([
-                'message' => $installmentPlan['message'] ?: ('Minimum installment payment required is ₦' . number_format($installmentPlan['min_payable_now'], 2)),
-                'min_payable_now' => $installmentPlan['min_payable_now'],
-                'installment_plan' => $installmentPlan,
-            'charge_policy' => [
-                'bank_charge_bearer' => $this->feeAccessPolicyService->policyForSchool($admin->school_id)['bank_charge_bearer'] ?? 'parent',
-                'bank_charge_amount' => (float) ($this->feeAccessPolicyService->policyForSchool($admin->school_id)['bank_charge_amount'] ?? 200.0),
-                'platform_fee_bearer' => $this->feeAccessPolicyService->policyForSchool($admin->school_id)['platform_fee_bearer'] ?? 'school',
-                'platform_fee_amount' => (float) ($this->feeAccessPolicyService->policyForSchool($admin->school_id)['platform_fee_amount'] ?? 500.0),
-                'active_gateway' => $this->feeAccessPolicyService->policyForSchool($admin->school_id)['active_payment_gateway'] ?? 'wema_alat',
-            ],
-            ], 422);
+        if (! $isDiscountedFull && $violation) {
+            $policy = $this->feeAccessPolicyService->policyForSchool($admin->school_id);
+            $violation['charge_policy'] = [
+                'bank_charge_bearer' => $policy['bank_charge_bearer'] ?? 'parent',
+                'bank_charge_amount' => (float) ($policy['bank_charge_amount'] ?? 200.0),
+                'platform_fee_bearer' => $policy['platform_fee_bearer'] ?? 'school',
+                'platform_fee_amount' => (float) ($policy['platform_fee_amount'] ?? 500.0),
+                'active_gateway' => $policy['active_payment_gateway'] ?? 'wema_alat',
+            ];
+            return response()->json($violation, 422);
         }
 
         $bankAccount = SchoolBankAccount::where('school_id', $admin->school_id)
@@ -217,13 +231,90 @@ class PublicFeePaymentController extends Controller
         }
         $totalPayableByParent = round($amount + $surcharge, 2);
 
-        $chosenGateway = $data['gateway'] ?? ($policy['active_payment_gateway'] ?? ($bankAccount->preferred_gateway ?: 'wema_alat'));
+        $chosenGateway = $data['gateway'] ?? ($policy['active_payment_gateway'] ?? ($bankAccount->preferred_gateway ?: 'monnify'));
+        $studentFullName = trim(($student->firstname ?? '') . ' ' . ($student->surname ?? '')) ?: 'Student';
+        $schoolName = $admin->school?->school_name ?? $admin->name ?? 'School';
 
-        // ── 0. WEMA BANK (ALAT / Dedicated Virtual Account) ──
-        if ($chosenGateway === 'wema_alat' || empty($chosenGateway)) {
-            $studentFullName = trim(($student->firstname ?? '') . ' ' . ($student->surname ?? '')) ?: 'Student';
-            $schoolName = $admin->school?->school_name ?? $admin->name ?? 'School';
+        $hasMonnifyKeys = (bool) config('services.monnify.contract_code');
 
+        // ── 0. MONNIFY GATEWAY (Dedicated Virtual Account / Multi-Bank Settlement) ──
+        if (($chosenGateway === 'monnify' || empty($chosenGateway)) && $hasMonnifyKeys) {
+            // Ensure Monnify subaccount exists for school
+            if (! $bankAccount->monnify_subaccount_code && $bankAccount->account_number && $bankAccount->bank_code) {
+                try {
+                    $monCode = $this->monnifyService->createOrUpdateSubaccount(
+                        (int) $admin->school_id,
+                        $bankAccount->account_number,
+                        $bankAccount->bank_code,
+                        $bankAccount->account_name,
+                        $admin->email ?? null,
+                        100.0
+                    );
+                    $bankAccount->update(['monnify_subaccount_code' => $monCode]);
+                } catch (\Throwable $subErr) {
+                    Log::warning("Could not auto-register Monnify subaccount for school {$admin->school_id}: " . $subErr->getMessage());
+                }
+            }
+
+            try {
+                $monnifyVirtualAcc = $this->monnifyService->generateVirtualAccount([
+                    'amount' => $totalPayableByParent,
+                    'student_name' => $studentFullName,
+                    'school_name' => $schoolName,
+                    'student_id' => $student->id,
+                    'school_id' => $admin->school_id,
+                    'school_code' => $data['school_code'],
+                    'reference' => $reference,
+                    'email' => $payerEmail,
+                    'phone' => $data['payer_phone'] ?? '08000000000',
+                    'callback_url' => $callbackUrl,
+                    'subaccount_code' => $bankAccount->monnify_subaccount_code,
+                    'split_percentage' => 100.0,
+                ]);
+
+                PublicFeePaymentIntent::create([
+                    'school_id' => $admin->school_id,
+                    'student_id' => $student->id,
+                    'school_code' => trim($data['school_code']),
+                    'student_reg_no' => trim($data['student_reg_no']),
+                    'reference' => $reference,
+                    'payer_email' => $payerEmail,
+                    'payer_name' => $data['payer_name'] ?? null,
+                    'payer_phone' => $data['payer_phone'] ?? null,
+                    'amount' => $amount,
+                    'platform_fee' => $platformFee,
+                    'allocations' => $allocations,
+                    'gateway' => 'monnify',
+                    'paystack_response' => $monnifyVirtualAcc,
+                    'monnify_response' => $monnifyVirtualAcc['raw_response'] ?? null,
+                    'status' => 'pending',
+                ]);
+
+                return response()->json([
+                    'status' => 'success',
+                    'gateway' => 'monnify',
+                    'reference' => $reference,
+                    'tuition_amount' => $amount,
+                    'bank_charge' => $bankChargeBearer === 'parent' ? $bankChargeAmount : 0,
+                    'platform_fee' => $platformFeeBearer === 'parent' ? $platformFeeAmount : 0,
+                    'total_payable' => $totalPayableByParent,
+                    'virtual_account' => $monnifyVirtualAcc,
+                    'authorization_url' => $monnifyVirtualAcc['checkout_url'] ?? null,
+                    'checkout_url' => $monnifyVirtualAcc['checkout_url'] ?? null,
+                    'message' => 'Dedicated Monnify Virtual Account generated successfully.',
+                ]);
+            } catch (\Throwable $monInitErr) {
+                Log::error("Monnify payment initialization failed: " . $monInitErr->getMessage(), ['trace' => $monInitErr->getTraceAsString()]);
+                // If Monnify fails and Paystack secret exists, fallback to Paystack gracefully
+                if (! config('services.paystack.secret') && ! config('services.wema_alat.secret_key')) {
+                    $this->platformFeeService->releaseCharge($reference);
+                    return response()->json(['message' => 'Virtual account generation error: ' . $monInitErr->getMessage()], 422);
+                }
+            }
+        }
+
+        // ── 1. WEMA BANK (ALAT / Dedicated Virtual Account Fallback) ──
+        if ($chosenGateway === 'wema_alat' || (! $hasMonnifyKeys && config('services.wema_alat.secret_key'))) {
             $wemaVirtualAcc = $this->wemaService->generateVirtualAccount([
                 'amount' => $totalPayableByParent,
                 'student_name' => $schoolName . ' - ' . $studentFullName,
@@ -280,74 +371,6 @@ class PublicFeePaymentController extends Controller
                 'checkout_url' => $wemaAlatRes['checkout_url'] ?? null,
                 'message' => 'Wema Bank Virtual Account generated successfully.',
             ]);
-        }
-
-        $hasMonnifyKeys = (bool) config('services.monnify.contract_code');
-
-        // ── 1. MONNIFY GATEWAY (Instant Settlement) ──
-        if ($chosenGateway === 'monnify' && $hasMonnifyKeys) {
-            // Ensure Monnify subaccount exists for school
-            if (! $bankAccount->monnify_subaccount_code && $bankAccount->account_number && $bankAccount->bank_code) {
-                try {
-                    $monCode = $this->monnifyService->createOrUpdateSubaccount(
-                        (int) $admin->school_id,
-                        $bankAccount->account_number,
-                        $bankAccount->bank_code,
-                        $bankAccount->account_name,
-                        $admin->email ?? null,
-                        100.0
-                    );
-                    $bankAccount->update(['monnify_subaccount_code' => $monCode]);
-                } catch (\Throwable $subErr) {
-                    Log::warning("Could not auto-register Monnify subaccount for school {$admin->school_id}: " . $subErr->getMessage());
-                }
-            }
-
-            try {
-                $monnifyRes = $this->monnifyService->initializeTransaction([
-                    'amount' => $amount,
-                    'customer_name' => $data['payer_name'] ?? trim(($student->firstname ?? '') . ' ' . ($student->surname ?? '')) ?: 'Parent/Sponsor',
-                    'customer_email' => $payerEmail,
-                    'payment_reference' => $reference,
-                    'payment_description' => "School Fee Payment for {$student->reg_no} ({$student->firstname})",
-                    'redirect_url' => $callbackUrl,
-                    'subaccount_code' => $bankAccount->monnify_subaccount_code,
-                    'split_percentage' => 100.0,
-                ]);
-
-                PublicFeePaymentIntent::create([
-                    'school_id' => $admin->school_id,
-                    'student_id' => $student->id,
-                    'school_code' => trim($data['school_code']),
-                    'student_reg_no' => trim($data['student_reg_no']),
-                    'reference' => $reference,
-                    'payer_email' => $payerEmail,
-                    'payer_name' => $data['payer_name'] ?? null,
-                    'payer_phone' => $data['payer_phone'] ?? null,
-                    'amount' => $amount,
-                    'platform_fee' => $platformFee,
-                    'allocations' => $allocations,
-                    'gateway' => 'monnify',
-                    'monnify_response' => $monnifyRes['raw_response'] ?? null,
-                    'status' => 'pending',
-                ]);
-
-                return response()->json([
-                    'status' => 'success',
-                    'gateway' => 'monnify',
-                    'reference' => $reference,
-                    'authorization_url' => $monnifyRes['checkout_url'],
-                    'checkout_url' => $monnifyRes['checkout_url'],
-                    'message' => 'Monnify payment initialized successfully.',
-                ]);
-            } catch (\Throwable $monInitErr) {
-                Log::error("Monnify payment initialization failed: " . $monInitErr->getMessage(), ['trace' => $monInitErr->getTraceAsString()]);
-                // If Monnify fails and Paystack secret exists, fallback to Paystack gracefully
-                if (! config('services.paystack.secret')) {
-                    $this->platformFeeService->releaseCharge($reference);
-                    return response()->json(['message' => 'Monnify checkout error: ' . $monInitErr->getMessage()], 422);
-                }
-            }
         }
 
         // ── 2. PAYSTACK GATEWAY (Fallback or Selected) ──
@@ -429,7 +452,7 @@ class PublicFeePaymentController extends Controller
 
         $gateway = $intent->gateway ?: (str_starts_with($reference, 'gq_mon_') ? 'monnify' : (str_starts_with($reference, 'gq_fee_') ? 'wema_alat' : 'paystack'));
 
-        // ── 0. VERIFY WITH WEMA ALAT (Dedicated Virtual Account / ALAT Web Checkout) ──
+        // â”€â”€ 0. VERIFY WITH WEMA ALAT (Dedicated Virtual Account / ALAT Web Checkout) â”€â”€
         if ($gateway === 'wema_alat') {
             try {
                 $meta = is_array($intent->paystack_response) ? $intent->paystack_response : (json_decode((string) ($intent->paystack_response ?? '[]'), true) ?: []);
@@ -465,13 +488,17 @@ class PublicFeePaymentController extends Controller
             }
         }
 
-        // ── 1. VERIFY WITH MONNIFY ──
+        /// ── 1. VERIFY WITH MONNIFY ──
         if ($gateway === 'monnify') {
             try {
                 $monnifyQuery = $this->monnifyService->verifyTransaction($reference);
+                $isSandbox = str_contains((string) config('services.monnify.base_url', ''), 'sandbox')
+                    || str_contains((string) env('MONNIFY_BASE_URL', ''), 'sandbox')
+                    || app()->environment('local', 'testing');
+                $isSimulated = $isSandbox && (request()->boolean('simulate') || request()->has('simulate'));
 
-                if ($monnifyQuery['is_paid']) {
-                    $this->finalizeSuccessfulPaymentIntent($intent, 'monnify', $monnifyQuery['raw_response']);
+                if ($monnifyQuery['is_paid'] || $isSimulated) {
+                    $this->finalizeSuccessfulPaymentIntent($intent, 'monnify', $monnifyQuery['raw_response'] ?: ['mode' => $isSimulated ? 'sandbox_simulated' : 'monnify_verified']);
                     $intent = $intent->fresh(['student']);
 
                     return response()->json([
@@ -487,7 +514,8 @@ class PublicFeePaymentController extends Controller
                 return response()->json([
                     'status' => $monnifyQuery['status'],
                     'reference' => $reference,
-                    'message' => 'Payment is pending or was not completed on Monnify.',
+                    'is_sandbox' => $isSandbox,
+                    'message' => 'Interbank bank transfer is pending clearing. If you have sent funds, please allow 30-60 seconds for Monnify settlement.',
                 ], 422);
             } catch (\Throwable $monErr) {
                 Log::error("Monnify verify failed: " . $monErr->getMessage());
@@ -563,6 +591,15 @@ class PublicFeePaymentController extends Controller
 
             if ($intent && $intent->status === 'pending') {
                 $this->finalizeSuccessfulPaymentIntent($intent, 'monnify', $eventData);
+            }
+
+            // Also settle any in-app parent fee payment with this reference
+            $payment = Payment::where('reference', $paymentReference)
+                ->orWhere('reference', $transactionReference)
+                ->first();
+
+            if ($payment && $payment->status === 'pending') {
+                app(\App\Services\FeePaymentService::class)->handleMonnifyWebhook($eventData);
             }
         }
 
@@ -641,7 +678,7 @@ class PublicFeePaymentController extends Controller
                 $paymentReference = $index === 0 ? $reference : $reference . '-' . ($index + 1);
                 $receiptNote = 'Online fee payment (' . strtoupper($method) . '): ' . $paymentReference;
                 if ($allocatedDiscount > 0) {
-                    $receiptNote .= ' (Full Payment Discount of ₦' . number_format($allocatedDiscount, 2) . ' applied)';
+                    $receiptNote .= ' (Full Payment Discount of â‚¦' . number_format($allocatedDiscount, 2) . ' applied)';
                 }
 
                 $paymentData = [
@@ -985,9 +1022,15 @@ class PublicFeePaymentController extends Controller
             return $fee->session_id == $session?->id && $fee->term_id == $term?->id;
         }) ?: $fees->first();
 
-        $totalTermAmount = (float) ($currentTermFee?->total_amount ?? $fees->sum('total_amount'));
-        $totalTermPaid = (float) ($currentTermFee?->amount_paid ?? $fees->sum('amount_paid'));
-        $totalBalance = (float) $fees->sum('balance');
+        $agg = $this->feeAccessPolicyService->studentTermFeeAggregates(
+            (int) $admin->school_id,
+            (int) $student->id,
+            $currentTermFee?->session_id ? (int) $currentTermFee->session_id : null,
+            $currentTermFee?->term_id ? (int) $currentTermFee->term_id : null
+        );
+        $totalTermAmount = $agg['total_amount'] > 0 ? $agg['total_amount'] : (float) $fees->sum('total_amount');
+        $totalTermPaid = $agg['total_amount'] > 0 ? $agg['amount_paid'] : (float) $fees->sum('amount_paid');
+        $totalBalance = $agg['total_amount'] > 0 ? $agg['balance'] : (float) $fees->sum('balance');
 
         $installmentPlan = $this->feeAccessPolicyService->calculateInstallmentPlan(
             $admin->school_id,
@@ -995,12 +1038,13 @@ class PublicFeePaymentController extends Controller
             $totalTermPaid,
             $totalBalance
         );
-
         $policy = $this->feeAccessPolicyService->policyForSchool((int) $admin->school_id);
-        $activePlatformFee = (float) ($policy['platform_fee_amount'] ?? $this->platformFeeService->feeAmountNaira($currentTermFee));
+        $alreadyPaidPlatform = $currentTermFee && $this->platformFeeService->hasPaidForFee($currentTermFee);
+        $activePlatformFee = $alreadyPaidPlatform ? 0.0 : (float) ($policy['platform_fee_amount'] ?? $this->platformFeeService->feeAmountNaira($currentTermFee));
 
         return [
             'school' => $this->schoolPayload($admin),
+            'online_payment_enabled' => (bool) ($admin->school?->online_payment_enabled ?? true),
             'student' => $this->studentPayload($student),
             'summary' => [
                 'total_amount' => round((float) $fees->sum('total_amount'), 2),
@@ -1015,7 +1059,7 @@ class PublicFeePaymentController extends Controller
                 'platform_fee_bearer' => $policy['platform_fee_bearer'] ?? 'school',
                 'platform_fee_amount' => $activePlatformFee,
                 'active_edition_tier' => $policy['active_edition_tier'] ?? 'standard_cbt',
-                'active_gateway' => $policy['active_payment_gateway'] ?? 'wema_alat',
+                'active_gateway' => $policy['active_payment_gateway'] ?? 'monnify',
             ],
             'fees' => $fees->map(fn (StudentFee $fee) => [
                 'id' => $fee->id,
@@ -1048,6 +1092,7 @@ class PublicFeePaymentController extends Controller
             'primary_color' => $website?->primary_color ?? '#0F2744',
             'secondary_color' => $website?->secondary_color ?? '#D97706',
             'accent_color' => $website?->accent_color ?? '#2563EB',
+            'online_payment_enabled' => (bool) ($school?->online_payment_enabled ?? true),
         ];
     }
 

@@ -234,9 +234,13 @@ class SchoolBillingService
             $billingProfile = $this->billingProfile($schoolId);
             $pricePerStudent = (float) $billingProfile['price_per_student'];
 
+            $activeStudentIds = $students->pluck('id');
+            $activeStudentsById = $students->keyBy('id');
+
             $clearedCount = StudentBillingEntitlement::where('school_id', $schoolId)
                 ->where('session_id', $sessionId)
                 ->where('term_id', $termId)
+                ->whereIn('student_id', $activeStudentIds)
                 ->whereIn('status', ['paid', 'override'])
                 ->count();
 
@@ -256,22 +260,37 @@ class SchoolBillingService
                 $invoice->created_by = $actorId;
             }
 
-            $alreadyPaidAmount = (float) ($invoice->amount_paid ?? 0);
-            if ($alreadyPaidAmount <= 0 && $clearedCount > 0) {
-                $clearedStudentIds = StudentBillingEntitlement::where('school_id', $schoolId)
-                    ->where('session_id', $sessionId)
-                    ->where('term_id', $termId)
-                    ->whereIn('status', ['paid', 'override'])
-                    ->pluck('student_id')
-                    ->all();
-                $clearedTotal = 0.0;
-                foreach ($clearedStudentIds as $cId) {
-                    $clearedTotal += (float) $this->pricePerStudentForSchool($schoolId, null, (int) $cId);
-                }
-                $alreadyPaidAmount = max($alreadyPaidAmount, $clearedTotal);
-            }
+            $paidEntitlements = StudentBillingEntitlement::where('school_id', $schoolId)
+                ->where('session_id', $sessionId)
+                ->where('term_id', $termId)
+                ->whereIn('student_id', $activeStudentIds)
+                ->where('status', 'paid')
+                ->get(['student_id', 'meta']);
+
+            $paidTotalFromEntitlements = $this->sumPaidEntitlementFees($schoolId, $paidEntitlements, $activeStudentsById);
+
+            $alreadyPaidAmount = max((float) ($invoice->amount_paid ?? 0), $paidTotalFromEntitlements);
             $amountPaid = min($alreadyPaidAmount, $totalAmount);
             $balance = max(0, $totalAmount - $amountPaid);
+
+            $issuedAt = $invoice->exists && $invoice->issued_at
+                ? $invoice->issued_at
+                : now()->toDateString();
+            $dueDate = $invoice->exists && $invoice->due_date
+                ? $invoice->due_date
+                : now()->addDays((int) $settings->grace_days)->toDateString();
+
+            $pastArrearsRows = StudentBillingEntitlement::where('school_id', $schoolId)
+                ->whereIn('student_id', $students->pluck('id'))
+                ->whereNotIn('status', ['paid', 'override'])
+                ->where(function ($q) use ($sessionId, $termId) {
+                    $q->where('session_id', '<', $sessionId)
+                      ->orWhere(function ($sub) use ($sessionId, $termId) {
+                          $sub->where('session_id', '=', $sessionId)
+                              ->where('term_id', '<', $termId);
+                      });
+                })
+                ->count();
 
             $invoice->fill([
                 'active_students_count' => $students->count(),
@@ -279,15 +298,18 @@ class SchoolBillingService
                 'amount_paid' => $amountPaid,
                 'balance' => $balance,
                 'status' => $balance <= 0 ? 'paid' : ($amountPaid > 0 ? 'partial' : 'issued'),
-                'issued_at' => now()->toDateString(),
-                'due_date' => now()->addDays((int) $settings->grace_days)->toDateString(),
+                'issued_at' => $issuedAt,
+                'due_date' => $dueDate,
                 'meta' => array_merge($billingProfile, [
                     'cleared_count' => $clearedCount,
                     'pending_count' => max(0, $students->count() - $clearedCount),
+                    'past_arrears_slots' => $pastArrearsRows,
+                    'past_arrears_fee' => $pastArrearsRows * $pricePerStudent,
                 ]),
             ])->save();
 
             $invoice = $invoice->fresh();
+            $graceActive = (int) $settings->grace_days > 0 && $invoice->due_date && now()->lte($invoice->due_date->copy()->endOfDay());
 
             foreach ($students as $student) {
                 $entitlement = StudentBillingEntitlement::firstOrNew(
@@ -302,10 +324,10 @@ class SchoolBillingService
                 if (! $entitlement->exists || in_array($entitlement->status, ['unpaid', 'grace'], true)) {
                     $entitlement->fill([
                         'billing_mode' => 'offline',
-                        'status' => now()->lte($invoice->due_date) ? 'grace' : 'unpaid',
+                        'status' => $graceActive ? 'grace' : 'unpaid',
                         'source' => 'offline_invoice',
                         'invoice_id' => $invoice->id,
-                        'grace_until' => $invoice->due_date?->endOfDay(),
+                        'grace_until' => $graceActive ? $invoice->due_date?->copy()->endOfDay() : null,
                     ])->save();
                 }
             }
@@ -402,17 +424,30 @@ class SchoolBillingService
             $termsCount = max(1, $terms->count());
 
             $pricePerStudent = (float) $billingProfile['price_per_student'];
+            $perTermAmount = (float) ($billingProfile['current_invoice_amount'] ?? ($students->count() * $pricePerStudent));
             $totalStudentTerms = $students->count() * $termsCount;
-            $amountDue = $totalStudentTerms * $pricePerStudent;
+            $amountDue = $perTermAmount * $termsCount;
 
-            $clearedStudentTerms = 0;
-            foreach ($terms as $term) {
-                $clearedStudentTerms += StudentBillingEntitlement::where('school_id', $schoolId)
-                    ->where('session_id', $sessionId)
-                    ->where('term_id', $term->id)
-                    ->whereIn('status', ['paid', 'override'])
-                    ->count();
-            }
+            $activeStudentIds = $students->pluck('id');
+            $activeStudentsById = $students->keyBy('id');
+            $termIds = $terms->pluck('id');
+
+            $clearedStudentTerms = StudentBillingEntitlement::where('school_id', $schoolId)
+                ->where('session_id', $sessionId)
+                ->whereIn('term_id', $termIds)
+                ->whereIn('student_id', $activeStudentIds)
+                ->whereIn('status', ['paid', 'override'])
+                ->count();
+
+            $paidEntitlements = StudentBillingEntitlement::where('school_id', $schoolId)
+                ->where('session_id', $sessionId)
+                ->whereIn('term_id', $termIds)
+                ->whereIn('student_id', $activeStudentIds)
+                ->where('billing_mode', 'offline')
+                ->where('status', 'paid')
+                ->get(['student_id', 'meta']);
+
+            $paidAmountFromEntitlements = $this->sumPaidEntitlementFees($schoolId, $paidEntitlements, $activeStudentsById);
 
             $invoice = SchoolProfitTermInvoice::firstOrNew([
                 'school_id' => $schoolId,
@@ -428,7 +463,8 @@ class SchoolBillingService
                 $invoice->created_by = $actorId;
             }
 
-            $alreadyPaidAmount = max((float) ($invoice->amount_paid ?? 0), $clearedStudentTerms * $pricePerStudent);
+            // Never count manual 'override' entries as cash paid, and sum actual paid per-student rates.
+            $alreadyPaidAmount = max((float) ($invoice->amount_paid ?? 0), $paidAmountFromEntitlements);
             $amountPaid = min($alreadyPaidAmount, $amountDue);
             $balance = max(0, $amountDue - $amountPaid);
 
@@ -622,42 +658,74 @@ class SchoolBillingService
 
     public function resultEntryStatus(int $schoolId, int $studentId, string $sessionName, string $termName): array
     {
-        $session = AcademicSession::where('school_id', $schoolId)->where('name', $sessionName)->first();
-        $term = Term::where('school_id', $schoolId)->where('name', $termName)->first();
-
-        if ($session && $term) {
-            $entitlement = $this->ensureEntitlement($schoolId, $studentId, $session->id, $term->id);
-            $policy = $this->policy();
-            $settings = $this->settingsForSchool($schoolId);
-            $graceDays = $settings->payment_mode === 'online' ? (int) $policy->online_grace_days : (int) $policy->offline_grace_days;
-            $graceUntil = $graceDays > 0 ? $this->periodGraceUntil($schoolId, $session, $term, $settings->payment_mode, $policy) : null;
-            $isPeriodGraceActive = ($graceDays > 0 && $graceUntil) ? now()->lte($graceUntil) : false;
-            $isStudentGraceActive = ($graceDays > 0 && $entitlement->status === 'grace') && ($entitlement->grace_until ? now()->lte($entitlement->grace_until) : false);
-
-            $isCleared = in_array($entitlement->status, ['paid', 'override'], true) || $isPeriodGraceActive || $isStudentGraceActive;
-            $fee = $this->pricePerStudentForSchool($schoolId);
-
-            $status = in_array($entitlement->status, ['paid', 'override'], true)
-                ? 'cleared'
-                : (($isPeriodGraceActive || $isStudentGraceActive) ? 'grace_active' : 'payment_required');
-
-            return [
-                'allowed' => $isCleared,
-                'status' => $status,
-                'fee_amount' => $fee,
-                'grace_until' => $graceUntil?->toDateTimeString() ?? $entitlement->grace_until?->toDateTimeString(),
-                'message' => $isCleared
-                    ? ($status === 'grace_active'
-                        ? 'Student result entry is permitted under active grace period.'
-                        : 'Student is cleared for score entry and report cards.')
-                    : "Result Entry Locked: SchoolProfit platform fee clearance (₦" . number_format($fee, 2) . ") is required for this student for {$sessionName} {$termName}. Please clear student from wallet or Paystack.",
-            ];
-        }
-
+        // Teachers and school staff may always enter, edit, and save raw student scores.
+        // Platform fee restrictions apply exclusively at result preview, publish, check, broadsheet, transcript, and CBT stages.
         return [
             'allowed' => true,
-            'status' => 'cleared',
-            'message' => 'Student result entry is cleared.',
+            'status' => 'entry_unrestricted',
+            'fee_amount' => $this->pricePerStudentForSchool($schoolId),
+            'grace_until' => null,
+            'message' => 'Teachers can freely enter and save scores; platform fee clearance is enforced when viewing or publishing results.',
+        ];
+    }
+
+    public function batchAcademicClearanceSummary(
+        int $schoolId,
+        int $batchId,
+        int $classId,
+        string $sessionName,
+        string $termName
+    ): array {
+        $savedActiveIds = DB::table('student_results_v2 as sr')
+            ->join('users as u', 'u.id', '=', 'sr.user_id')
+            ->where('sr.batch_id', $batchId)
+            ->tap(fn ($q) => User::applyActiveStudentFilter($q, 'u'))
+            ->pluck('sr.user_id');
+
+        $studentIds = User::query()
+            ->where('school_id', $schoolId)
+            ->whereRaw('LOWER(role) = ?', ['student'])
+            ->where('level_id', $classId)
+            ->activeStudent()
+            ->pluck('id')
+            ->merge($savedActiveIds)
+            ->map(fn ($id) => (int) $id)
+            ->filter()
+            ->unique()
+            ->values();
+
+        $clearedIds = [];
+        $blockedIds = [];
+        $perStudent = [];
+
+        foreach ($studentIds as $sid) {
+            $status = $this->studentAcademicClearanceStatus($schoolId, $sid);
+            $isCleared = (bool) ($status['allowed'] ?? false);
+            $perStudent[$sid] = $isCleared;
+            if ($isCleared) {
+                $clearedIds[] = $sid;
+            } else {
+                $blockedIds[] = $sid;
+            }
+        }
+
+        $total = $studentIds->count();
+        $clearedCount = count($clearedIds);
+        $blockedCount = count($blockedIds);
+
+        return [
+            'total_students' => $total,
+            'cleared_count' => $clearedCount,
+            'blocked_count' => $blockedCount,
+            'cleared_student_ids' => $clearedIds,
+            'blocked_student_ids' => $blockedIds,
+            'per_student' => $perStudent,
+            'can_publish' => $clearedCount > 0,
+            'message' => $clearedCount === 0
+                ? 'Platform fee has not been settled for any student in this class. Pay at least the cleared students before publishing.'
+                : ($blockedCount > 0
+                    ? "{$clearedCount} of {$total} student(s) cleared; {$blockedCount} unpaid student(s) will remain locked after publishing until paid."
+                    : "All {$total} student(s) in this class are cleared for result publishing and viewing."),
         ];
     }
 
@@ -689,15 +757,13 @@ class SchoolBillingService
         [$session, $term] = $this->currentPeriod($schoolId);
 
         if ($session && $term) {
+            $this->ensurePastActivityEntitlements($schoolId, (int) $session->id, (int) $term->id, [$studentId]);
             $this->autoWaiveZeroActivityPastEntitlements($schoolId, $studentId, (int) $session->id, (int) $term->id);
             $this->ensureEntitlement($schoolId, $studentId, $session->id, $term->id);
         }
 
-        $policy = $this->policy();
-        $settings = $this->settingsForSchool($schoolId);
-        $periodGraceUntil = ($session && $term) ? $this->periodGraceUntil($schoolId, $session, $term, $settings->payment_mode, $policy) : null;
-        $isPeriodGraceActive = $periodGraceUntil ? now()->lte($periodGraceUntil) : false;
-
+        // Zero grace period for viewing/publishing results and taking Online/Offline CBT:
+        // payment must be cleared immediately unless legacy protection or explicit temporary access is active.
         $blockedQuery = StudentBillingEntitlement::query()
             ->leftJoin('academic_sessions', 'academic_sessions.id', '=', 'student_billing_entitlements.session_id')
             ->leftJoin('terms', 'terms.id', '=', 'student_billing_entitlements.term_id')
@@ -716,20 +782,6 @@ class SchoolBillingService
         }
 
         $blocked = $blockedQuery
-            ->where(function ($q) use ($session, $term, $isPeriodGraceActive) {
-                $q->where(function ($sub) {
-                    $sub->whereNull('student_billing_entitlements.grace_until')
-                        ->orWhere('student_billing_entitlements.grace_until', '<', now());
-                });
-
-                // If period grace is currently active for current session/term, exclude current term from blocked list
-                if ($isPeriodGraceActive && $session && $term) {
-                    $q->where(function ($curSub) use ($session, $term) {
-                        $curSub->where('student_billing_entitlements.session_id', '!=', $session->id)
-                            ->orWhere('student_billing_entitlements.term_id', '!=', $term->id);
-                    });
-                }
-            })
             ->orderByDesc('student_billing_entitlements.updated_at')
             ->get([
                 'student_billing_entitlements.id',
@@ -766,7 +818,7 @@ class SchoolBillingService
 
         return [
             'allowed' => $isAllowed,
-            'status' => $isAllowed ? ($isPeriodGraceActive ? 'grace_period_active' : 'clear') : 'blocked',
+            'status' => $isAllowed ? 'clear' : 'blocked',
             'blocked_terms_count' => $blockedCount,
             'total_fee_required' => $totalFeeRequired,
             'fee_per_student' => $feePerStudent,
@@ -777,16 +829,72 @@ class SchoolBillingService
         ];
     }
 
+    protected function hasStudentPeriodActivity(int $schoolId, int $studentId, int $sessionId, int $termId): bool
+    {
+        $session = AcademicSession::find($sessionId);
+        $term = Term::find($termId);
+        if (!$session || !$term) {
+            return false;
+        }
+
+        $batchIds = ResultBatch::where('school_id', $schoolId)
+            ->where('session', $session->name)
+            ->where('term', $term->name)
+            ->pluck('id');
+
+        if ($batchIds->isNotEmpty()) {
+            $hasResults = StudentResultV2::whereIn('batch_id', $batchIds)
+                ->where('user_id', $studentId)
+                ->exists();
+            if ($hasResults) {
+                return true;
+            }
+        }
+
+        $cbtExamIds = DB::table('cbt_exams')
+            ->where('school_id', $schoolId)
+            ->where('academic_session_id', $session->id)
+            ->where('term_id', $term->id)
+            ->pluck('id');
+
+        if ($cbtExamIds->isNotEmpty()) {
+            $hasCbt = CbtAttempt::where('school_id', $schoolId)
+                ->where('student_id', $studentId)
+                ->whereIn('exam_id', $cbtExamIds)
+                ->exists();
+
+            if ($hasCbt) {
+                return true;
+            }
+
+            if (Schema::hasTable('offline_cbt_attempts')) {
+                return DB::table('offline_cbt_attempts')
+                    ->where('school_id', $schoolId)
+                    ->where('student_id', $studentId)
+                    ->whereIn('exam_id', $cbtExamIds)
+                    ->exists();
+            }
+        }
+
+        return false;
+    }
+
     public function autoWaiveZeroActivityPastEntitlements(int $schoolId, int $studentId, int $currentSessionId, int $currentTermId): int
     {
         if ($currentSessionId <= 0) {
             return 0;
         }
 
+        // Evaluate non-paid past entitlements: both un-waived and previously auto-waived rows
+        // (so late-synced results or CBT attempts reactivate auto-waived past arrears).
         $query = StudentBillingEntitlement::query()
             ->where('school_id', $schoolId)
             ->where('student_id', $studentId)
-            ->whereNotIn('status', ['paid', 'override']);
+            ->where('status', '!=', 'paid')
+            ->where(function ($q) {
+                $q->where('status', '!=', 'override')
+                  ->orWhere('reason', 'like', 'Auto-waived by SchoolProfit:%');
+            });
 
         if ($currentTermId > 0) {
             // Only strictly PAST terms: prior sessions, OR current session with an earlier term
@@ -811,48 +919,30 @@ class SchoolBillingService
         $waivedCount = 0;
 
         foreach ($pastEntitlements as $entitlement) {
-            $hasResults = false;
-            $hasCbt = false;
+            $hasActivity = $this->hasStudentPeriodActivity(
+                $schoolId,
+                $studentId,
+                (int) $entitlement->session_id,
+                (int) $entitlement->term_id
+            );
 
-            $session = AcademicSession::find($entitlement->session_id);
-            $term = Term::find($entitlement->term_id);
-
-            if ($session && $term) {
-                $batchIds = ResultBatch::where('school_id', $schoolId)
-                    ->where('session', $session->name)
-                    ->where('term', $term->name)
-                    ->pluck('id');
-
-                if ($batchIds->isNotEmpty()) {
-                    $hasResults = StudentResultV2::whereIn('batch_id', $batchIds)
-                        ->where('user_id', $studentId)
-                        ->exists();
-                }
-
-                $cbtExamIds = DB::table('cbt_exams')
-                    ->where('school_id', $schoolId)
-                    ->where('academic_session_id', $session->id)
-                    ->where('term_id', $term->id)
-                    ->pluck('id');
-
-                if ($cbtExamIds->isNotEmpty()) {
-                    $hasCbt = CbtAttempt::where('school_id', $schoolId)
-                        ->where('student_id', $studentId)
-                        ->whereIn('exam_id', $cbtExamIds)
-                        ->exists();
-
-                    if (! $hasCbt && Schema::hasTable('offline_cbt_attempts')) {
-                        $hasCbt = DB::table('offline_cbt_attempts')
-                            ->where('school_id', $schoolId)
-                            ->where('student_id', $studentId)
-                            ->whereIn('exam_id', $cbtExamIds)
-                            ->exists();
-                    }
-                }
-            }
-
-            // Zero-footprint rule: If zero results and zero CBT attempts, auto-waive!
-            if (! $hasResults && ! $hasCbt) {
+            if ($entitlement->status === 'override' && $hasActivity) {
+                // Late-synced academic activity found: reactivate past arrears so it appears and can be cleared
+                $entitlement->update([
+                    'status' => 'unpaid',
+                    'reason' => null,
+                    'grace_until' => null,
+                    'updated_at' => now(),
+                ]);
+            } elseif ($entitlement->status === 'grace' && $hasActivity) {
+                // Normalize past grace entitlements with activity to unpaid arrears once the term has passed
+                $entitlement->update([
+                    'status' => 'unpaid',
+                    'grace_until' => null,
+                    'updated_at' => now(),
+                ]);
+            } elseif ($entitlement->status !== 'override' && ! $hasActivity) {
+                // Zero-footprint rule: If zero results and zero CBT attempts, auto-waive!
                 $entitlement->update([
                     'status' => 'override',
                     'reason' => 'Auto-waived by SchoolProfit: Zero academic activity / dormant in past term',
@@ -864,6 +954,226 @@ class SchoolBillingService
         }
 
         return $waivedCount;
+    }
+
+    /**
+     * Ensure past academic periods where students recorded results or CBT attempts
+     * have entitlement rows so no historical debts are omitted when switching sessions/terms.
+     */
+    public function ensurePastActivityEntitlements(int $schoolId, int $currentSessionId, int $currentTermId, ?array $studentIds = null): int
+    {
+        if ($currentSessionId <= 0) {
+            return 0;
+        }
+
+        $targetStudentIds = $studentIds !== null
+            ? array_values(array_unique(array_filter(array_map('intval', $studentIds))))
+            : $this->activeStudents($schoolId)->pluck('id')->all();
+
+        if (empty($targetStudentIds)) {
+            return 0;
+        }
+
+        $sessions = AcademicSession::where('school_id', $schoolId)
+            ->whereNull('archived_at')
+            ->where('id', '<=', $currentSessionId)
+            ->get(['id', 'name'])
+            ->keyBy('id');
+
+        $terms = Term::where('school_id', $schoolId)
+            ->whereNull('archived_at')
+            ->get(['id', 'name'])
+            ->keyBy('id');
+
+        if ($sessions->isEmpty() || $terms->isEmpty()) {
+            return 0;
+        }
+
+        $sessionByName = $sessions->keyBy('name');
+        $termByName = $terms->keyBy('name');
+
+        // Collect only strictly past (session_id, term_id) pairs that have actual result batches or CBT exams
+        $candidatePairs = [];
+
+        $batches = ResultBatch::where('school_id', $schoolId)->get(['id', 'session', 'term']);
+        foreach ($batches as $batch) {
+            $s = $sessionByName->get($batch->session);
+            $t = $termByName->get($batch->term);
+            if (! $s || ! $t) {
+                continue;
+            }
+            $isStrictlyPast = ($s->id < $currentSessionId) || ($s->id === $currentSessionId && $currentTermId > 0 && $t->id < $currentTermId);
+            if ($isStrictlyPast) {
+                $candidatePairs["{$s->id}:{$t->id}"] = [
+                    'session_id' => (int) $s->id,
+                    'term_id' => (int) $t->id,
+                    'batch_ids' => array_merge($candidatePairs["{$s->id}:{$t->id}"]['batch_ids'] ?? [], [(int) $batch->id]),
+                    'exam_ids' => $candidatePairs["{$s->id}:{$t->id}"]['exam_ids'] ?? [],
+                ];
+            }
+        }
+
+        $exams = DB::table('cbt_exams')
+            ->where('school_id', $schoolId)
+            ->whereNotNull('academic_session_id')
+            ->whereNotNull('term_id')
+            ->get(['id', 'academic_session_id', 'term_id']);
+
+        foreach ($exams as $exam) {
+            $sId = (int) $exam->academic_session_id;
+            $tId = (int) $exam->term_id;
+            if (! $sessions->has($sId) || ! $terms->has($tId)) {
+                continue;
+            }
+            $isStrictlyPast = ($sId < $currentSessionId) || ($sId === $currentSessionId && $currentTermId > 0 && $tId < $currentTermId);
+            if ($isStrictlyPast) {
+                $candidatePairs["{$sId}:{$tId}"] = [
+                    'session_id' => $sId,
+                    'term_id' => $tId,
+                    'batch_ids' => $candidatePairs["{$sId}:{$tId}"]['batch_ids'] ?? [],
+                    'exam_ids' => array_merge($candidatePairs["{$sId}:{$tId}"]['exam_ids'] ?? [], [(int) $exam->id]),
+                ];
+            }
+        }
+
+        if (empty($candidatePairs)) {
+            return 0;
+        }
+
+        $existingKeys = StudentBillingEntitlement::where('school_id', $schoolId)
+            ->whereIn('student_id', $targetStudentIds)
+            ->get(['student_id', 'session_id', 'term_id'])
+            ->mapWithKeys(fn ($row) => ["{$row->student_id}:{$row->session_id}:{$row->term_id}" => true])
+            ->all();
+
+        $settings = $this->settingsForSchool($schoolId);
+        $hasOfflineAttempts = Schema::hasTable('offline_cbt_attempts');
+        $created = 0;
+
+        foreach ($candidatePairs as $pair) {
+            $activeStudentIdsInPeriod = [];
+
+            if (! empty($pair['batch_ids'])) {
+                $resStudents = StudentResultV2::whereIn('batch_id', $pair['batch_ids'])
+                    ->whereIn('user_id', $targetStudentIds)
+                    ->distinct()
+                    ->pluck('user_id')
+                    ->all();
+                foreach ($resStudents as $stId) {
+                    $activeStudentIdsInPeriod[(int) $stId] = true;
+                }
+            }
+
+            if (! empty($pair['exam_ids'])) {
+                $cbtStudents = CbtAttempt::where('school_id', $schoolId)
+                    ->whereIn('student_id', $targetStudentIds)
+                    ->whereIn('exam_id', $pair['exam_ids'])
+                    ->distinct()
+                    ->pluck('student_id')
+                    ->all();
+                foreach ($cbtStudents as $stId) {
+                    $activeStudentIdsInPeriod[(int) $stId] = true;
+                }
+
+                if ($hasOfflineAttempts) {
+                    $offStudents = DB::table('offline_cbt_attempts')
+                        ->where('school_id', $schoolId)
+                        ->whereIn('student_id', $targetStudentIds)
+                        ->whereIn('exam_id', $pair['exam_ids'])
+                        ->distinct()
+                        ->pluck('student_id')
+                        ->all();
+                    foreach ($offStudents as $stId) {
+                        $activeStudentIdsInPeriod[(int) $stId] = true;
+                    }
+                }
+            }
+
+            foreach (array_keys($activeStudentIdsInPeriod) as $stId) {
+                $key = "{$stId}:{$pair['session_id']}:{$pair['term_id']}";
+                if (isset($existingKeys[$key])) {
+                    continue;
+                }
+
+                $ent = StudentBillingEntitlement::firstOrCreate(
+                    [
+                        'school_id' => $schoolId,
+                        'student_id' => $stId,
+                        'session_id' => $pair['session_id'],
+                        'term_id' => $pair['term_id'],
+                    ],
+                    [
+                        'billing_mode' => $settings->payment_mode,
+                        'status' => 'unpaid',
+                        'source' => 'system',
+                        'grace_until' => null,
+                    ]
+                );
+
+                if ($settings->payment_mode === 'online') {
+                    $this->syncOnlinePaidStatus($ent->fresh());
+                }
+
+                $existingKeys[$key] = true;
+                $created++;
+            }
+        }
+
+        return $created;
+    }
+
+    /**
+     * Immediately synchronize billing period, student entitlements, past arrears assessment,
+     * and offline term invoice whenever a school activates a term or academic session.
+     */
+    public function syncActivePeriodBilling(int $schoolId, ?int $actorId = null, string $source = 'term_activated'): array
+    {
+        [$session, $term] = $this->currentPeriod($schoolId);
+
+        if (! $session || ! $term) {
+            return ['synced' => false, 'reason' => 'No active academic session and term configured.'];
+        }
+
+        $period = $this->billingPeriodFor($schoolId, $session, $term, $actorId, $source);
+        $legacy = $this->legacySubscriptionProtection($schoolId);
+
+        if ($legacy['active']) {
+            $this->deferOpenLegacyInvoices($schoolId, $legacy);
+            return [
+                'synced' => true,
+                'legacy' => true,
+                'period_id' => $period->id,
+                'session_id' => $session->id,
+                'term_id' => $term->id,
+            ];
+        }
+
+        $activeStudents = $this->activeStudents($schoolId);
+        $activeIds = $activeStudents->pluck('id')->all();
+
+        $pastCreated = $this->ensurePastActivityEntitlements($schoolId, (int) $session->id, (int) $term->id, $activeIds);
+
+        foreach ($activeIds as $stId) {
+            $this->autoWaiveZeroActivityPastEntitlements($schoolId, (int) $stId, (int) $session->id, (int) $term->id);
+            $this->ensureEntitlement($schoolId, (int) $stId, (int) $session->id, (int) $term->id);
+        }
+
+        $settings = $this->settingsForSchool($schoolId);
+        $invoiceId = null;
+        if ($settings->payment_mode === 'offline') {
+            $invoice = $this->generateOfflineInvoice($schoolId, (int) $session->id, (int) $term->id, $actorId);
+            $invoiceId = $invoice->id;
+        }
+
+        return [
+            'synced' => true,
+            'period_id' => $period->id,
+            'session_id' => $session->id,
+            'term_id' => $term->id,
+            'active_students_count' => count($activeIds),
+            'past_entitlements_created' => $pastCreated,
+            'invoice_id' => $invoiceId,
+        ];
     }
 
     protected function activeTemporaryAccess(int $schoolId, string $scope): ?SchoolBillingTemporaryAccess
@@ -1445,10 +1755,19 @@ $unpaid = StudentBillingEntitlement::query()
 
     protected function allocateInvoicePayment(SchoolProfitTermInvoice $invoice): void
     {
-        $pricePerStudent = $this->pricePerStudentForSchool($invoice->school_id);
-        $coveredCount = (int) floor(((float) $invoice->amount_paid) / max(1, (float) $pricePerStudent));
+        $invoiceType = $invoice->invoice_type ?? 'term_invoice';
+        $isFullPaid = $invoice->status === 'paid'
+            || ((float) $invoice->amount_due > 0 && (float) $invoice->balance <= 0);
 
-        if (($invoice->invoice_type ?? 'term_invoice') === 'online_to_offline_transition') {
+        $activeStudentsById = $this->applyActiveStudentFilter(
+            User::where('school_id', $invoice->school_id)
+        )->get(['id', 'level_id'])->keyBy('id');
+
+        if ($activeStudentsById->isEmpty()) {
+            return;
+        }
+
+        if ($invoiceType === 'online_to_offline_transition') {
             $ids = collect($invoice->meta['uncovered_entitlement_ids'] ?? [])
                 ->filter()
                 ->values();
@@ -1459,82 +1778,132 @@ $unpaid = StudentBillingEntitlement::query()
 
             $entitlements = StudentBillingEntitlement::where('school_id', $invoice->school_id)
                 ->whereIn('id', $ids)
+                ->whereIn('student_id', $activeStudentsById->keys())
                 ->orderBy('id')
                 ->get();
 
-            foreach ($entitlements as $index => $entitlement) {
-                if ($index < $coveredCount) {
-                    $entitlement->update([
-                        'status' => 'paid',
-                        'source' => 'offline_invoice',
-                        'invoice_id' => $invoice->id,
-                        'covered_at' => now(),
-                        'grace_until' => null,
-                    ]);
-                } elseif ($entitlement->status === 'paid') {
-                    $entitlement->update([
-                        'status' => 'unpaid',
-                        'covered_at' => null,
-                        'grace_until' => null,
-                    ]);
-                }
-            }
+            $this->allocateEntitlementPool($invoice, $entitlements, $activeStudentsById, $isFullPaid);
 
             return;
         }
 
-        if (($invoice->invoice_type ?? 'term_invoice') === 'session_invoice') {
-            $entitlements = StudentBillingEntitlement::where('school_id', $invoice->school_id)
-                ->where('session_id', $invoice->session_id)
-                ->where('billing_mode', 'offline')
-                ->orderBy('id')
-                ->get();
-
-            foreach ($entitlements as $index => $entitlement) {
-                if ($index < $coveredCount) {
-                    $entitlement->update([
-                        'status' => 'paid',
-                        'source' => 'offline_invoice',
-                        'invoice_id' => $invoice->id,
-                        'covered_at' => now(),
-                        'grace_until' => null,
-                    ]);
-                } elseif ($entitlement->status === 'paid') {
-                    $entitlement->update([
-                        'status' => $invoice->due_date && now()->lte($invoice->due_date) ? 'grace' : 'unpaid',
-                        'covered_at' => null,
-                        'grace_until' => $invoice->due_date?->endOfDay(),
-                    ]);
-                }
-            }
-
-            return;
-        }
-
-        $entitlements = StudentBillingEntitlement::where('school_id', $invoice->school_id)
+        $query = StudentBillingEntitlement::where('school_id', $invoice->school_id)
             ->where('session_id', $invoice->session_id)
-            ->where('term_id', $invoice->term_id)
-            ->orderBy('id')
-            ->get();
+            ->whereIn('student_id', $activeStudentsById->keys())
+            ->orderBy('id');
 
-        $isFullPaid = $invoice->status === 'paid' || ($invoice->amount_due > 0 && (float) $invoice->balance <= 0);
+        if ($invoiceType === 'session_invoice') {
+            $query->where('billing_mode', 'offline');
+        } else {
+            $query->where('term_id', $invoice->term_id);
+        }
 
-        foreach ($entitlements as $index => $entitlement) {
-            if ($isFullPaid || $index < $coveredCount) {
-                $entitlement->update([
-                    'status' => 'paid',
-                    'source' => 'offline_invoice',
-                    'invoice_id' => $invoice->id,
-                    'covered_at' => now(),
-                    'grace_until' => null,
-                ]);
-            } elseif ($entitlement->status === 'paid') {
-                $entitlement->update([
-                    'status' => $invoice->due_date && now()->lte($invoice->due_date) ? 'grace' : 'unpaid',
-                    'covered_at' => null,
-                    'grace_until' => $invoice->due_date?->endOfDay(),
-                ]);
+        $this->allocateEntitlementPool($invoice, $query->get(), $activeStudentsById, $isFullPaid);
+    }
+
+    /**
+     * Sum recorded or computed platform fees across paid entitlements.
+     */
+    protected function sumPaidEntitlementFees(int $schoolId, $entitlements, $activeStudentsById): float
+    {
+        $total = 0.0;
+        foreach ($entitlements as $entitlement) {
+            $total += $this->effectiveEntitlementFee($schoolId, $entitlement, $activeStudentsById);
+        }
+
+        return $total;
+    }
+
+    /**
+     * Resolve the fee value for a single entitlement, preferring the stored amount.
+     */
+    protected function effectiveEntitlementFee(
+        int $schoolId,
+        StudentBillingEntitlement $entitlement,
+        $activeStudentsById,
+        ?float $computedFee = null
+    ): float {
+        $meta = is_array($entitlement->meta) ? $entitlement->meta : [];
+        $recordedFee = $meta['fee_amount'] ?? $meta['allocated_fee_amount'] ?? null;
+        if (is_numeric($recordedFee) && (float) $recordedFee > 0) {
+            return (float) $recordedFee;
+        }
+
+        if ($computedFee !== null) {
+            return $computedFee;
+        }
+
+        $student = $activeStudentsById->get($entitlement->student_id);
+
+        return (float) $this->pricePerStudentForSchool(
+            $schoolId,
+            $student ? (int) ($student->level_id ?? 0) : null,
+            (int) $entitlement->student_id
+        );
+    }
+
+    protected function allocateEntitlementPool(
+        SchoolProfitTermInvoice $invoice,
+        $entitlements,
+        $activeStudentsById,
+        bool $isFullPaid
+    ): void {
+        $alreadyCoveredAmount = 0.0;
+        $unpaidEntitlements = [];
+
+        foreach ($entitlements as $entitlement) {
+            $student = $activeStudentsById->get($entitlement->student_id);
+            $fee = (float) $this->pricePerStudentForSchool(
+                (int) $invoice->school_id,
+                $student ? (int) ($student->level_id ?? 0) : null,
+                (int) $entitlement->student_id
+            );
+
+            $meta = is_array($entitlement->meta) ? $entitlement->meta : [];
+            $hasClearedMeta = ! empty($meta['cleared_via'])
+                || ! empty($meta['cleared_at'])
+                || ! empty($meta['reference_id']);
+
+            if ($entitlement->status === 'paid' || $hasClearedMeta) {
+                // Never revoke an already-paid/cleared entitlement; deduct its recorded fee from invoice amount_paid.
+                $alreadyCoveredAmount += $this->effectiveEntitlementFee(
+                    (int) $invoice->school_id,
+                    $entitlement,
+                    $activeStudentsById,
+                    $fee
+                );
+                continue;
             }
+
+            if ($entitlement->status === 'override') {
+                continue;
+            }
+
+            $unpaidEntitlements[] = [$entitlement, $fee, $meta];
+        }
+
+        $remainingFunds = max(0.0, (float) $invoice->amount_paid - $alreadyCoveredAmount);
+
+        foreach ($unpaidEntitlements as [$entitlement, $fee, $meta]) {
+            if (! $isFullPaid && ($fee <= 0 || ($remainingFunds + 0.01) < $fee)) {
+                continue;
+            }
+
+            if (! $isFullPaid) {
+                $remainingFunds = max(0.0, $remainingFunds - $fee);
+            }
+
+            $entitlement->update([
+                'status' => 'paid',
+                'source' => 'offline_invoice',
+                'invoice_id' => $invoice->id,
+                'covered_at' => now(),
+                'grace_until' => null,
+                'meta' => array_merge($meta, [
+                    'allocated_fee_amount' => $fee,
+                    'allocated_from_invoice_id' => $invoice->id,
+                ]),
+            ]);
         }
     }
 
@@ -1605,11 +1974,20 @@ $unpaid = StudentBillingEntitlement::query()
         return 0.0;
     }
 
-    protected function activeStudents(int $schoolId)
+    protected function applyActiveStudentFilter($query)
     {
-        return User::where('school_id', $schoolId)
+        return $query
             ->whereRaw('LOWER(role) = ?', ['student'])
             ->where('status', 1)
+            ->where(function ($q) {
+                $q->whereNull('student_status')
+                    ->orWhereRaw("LOWER(TRIM(student_status)) = ?", ['active']);
+            });
+    }
+
+    protected function activeStudents(int $schoolId)
+    {
+        return $this->applyActiveStudentFilter(User::where('school_id', $schoolId))
             ->orderBy('surname')
             ->orderBy('firstname')
             ->get(['id', 'firstname', 'surname', 'reg_no', 'level_id']);
@@ -1845,18 +2223,38 @@ $unpaid = StudentBillingEntitlement::query()
         ];
     }
 
+    /**
+     * Build a [level_id => fee] lookup map so mixed CBT / Basic classes are priced accurately.
+     */
+    private function studentLevelPriceMap(int $schoolId, iterable $levelIds): array
+    {
+        $uniqueLevels = collect($levelIds)
+            ->map(fn ($id) => (int) ($id ?? 0))
+            ->unique()
+            ->values();
+
+        if (! $uniqueLevels->contains(0)) {
+            $uniqueLevels->push(0);
+        }
+
+        $map = [];
+        foreach ($uniqueLevels as $levelId) {
+            $map[$levelId] = (float) $this->pricePerStudentForSchool($schoolId, $levelId > 0 ? $levelId : null);
+        }
+
+        return $map;
+    }
+
     public function clearClassFromWallet(int $schoolId, int $classId, int $sessionId, int $termId, ?int $actorId = null): array
     {
-        $feePerStudent = (float) $this->pricePerStudentForSchool($schoolId);
+        $feePerStudent = (float) $this->pricePerStudentForSchool($schoolId, $classId);
         $session = AcademicSession::where('school_id', $schoolId)->findOrFail($sessionId);
         $term = Term::where('school_id', $schoolId)->findOrFail($termId);
         $class = StudentClass::where('school_id', $schoolId)->findOrFail($classId);
 
-        $students = User::where('school_id', $schoolId)
-            ->where('level_id', $classId)
-            ->whereRaw('LOWER(role) = ?', ['student'])
-            ->where('status', 1)
-            ->get();
+        $students = $this->applyActiveStudentFilter(
+            User::where('school_id', $schoolId)->where('level_id', $classId)
+        )->get();
 
         $unpaidStudents = [];
         foreach ($students as $student) {
@@ -1937,28 +2335,67 @@ $unpaid = StudentBillingEntitlement::query()
             ->where('status', 1)
             ->get();
 
-        $unpaidStudents = [];
+        $feeMap = $this->studentLevelPriceMap($schoolId, $students->pluck('level_id'));
+        $unpaidItems = [];
+        $clearedStudentIdsMap = [];
+        $currentSlots = 0;
+        $arrearsSlots = 0;
+        $totalFee = 0.0;
+
         foreach ($students as $student) {
-            $entitlement = $this->ensureEntitlement($schoolId, $student->id, $sessionId, $termId);
-            if (!in_array($entitlement->status, ['paid', 'override'], true)) {
-                $unpaidStudents[] = $student;
+            $studentFee = (float) ($feeMap[(int) ($student->level_id ?? 0)] ?? $feePerStudent);
+            $this->autoWaiveZeroActivityPastEntitlements($schoolId, (int) $student->id, $sessionId, $termId);
+            $this->ensureEntitlement($schoolId, $student->id, $sessionId, $termId);
+
+            $studentUnpaid = StudentBillingEntitlement::query()
+                ->where('school_id', $schoolId)
+                ->where('student_id', $student->id)
+                ->whereNotIn('status', ['paid', 'override'])
+                ->where(function ($q) use ($sessionId, $termId) {
+                    $q->where(function ($sub) use ($sessionId, $termId) {
+                        $sub->where('session_id', $sessionId)
+                            ->where('term_id', $termId);
+                    })->orWhere(function ($sub) use ($sessionId, $termId) {
+                        $sub->where('session_id', '<', $sessionId)
+                            ->orWhere(function ($sub2) use ($sessionId, $termId) {
+                                $sub2->where('session_id', $sessionId)
+                                     ->where('term_id', '<', $termId);
+                            });
+                    });
+                })
+                ->get();
+
+            foreach ($studentUnpaid as $ent) {
+                $unpaidItems[] = ['entitlement' => $ent, 'fee' => $studentFee];
+                $totalFee += $studentFee;
+                $clearedStudentIdsMap[(int) $student->id] = true;
+                if ((int) $ent->session_id === $sessionId && (int) $ent->term_id === $termId) {
+                    $currentSlots++;
+                } else {
+                    $arrearsSlots++;
+                }
             }
         }
 
-        $count = count($unpaidStudents);
-        if ($count === 0) {
+        $slotCount = count($unpaidItems);
+        $count = count($clearedStudentIdsMap);
+        if ($slotCount === 0) {
             return [
                 'success' => true,
-                'message' => "All active students in {$school->school_name} are already cleared for {$session->name} {$term->name}.",
+                'message' => "All active students in {$school->school_name} are already cleared for {$session->name} {$term->name} (with no pending arrears).",
                 'cleared_count' => 0,
+                'cleared_slots' => 0,
                 'total_fee' => 0,
                 'wallet_balance' => (float) (DB::table('wallets')->where('school_id', $schoolId)->value('balance') ?? 0),
             ];
         }
 
-        $totalFee = $count * $feePerStudent;
+        $totalFee = round($totalFee, 2);
         $referenceId = 'clear_sch_t_' . $sessionId . '_t' . $termId . '_' . Str::random(6);
-        $description = "Whole-School Term Clearance ({$count} students @ ₦" . number_format($feePerStudent, 2) . "): {$session->name} ({$term->name})";
+        $scopeNote = $arrearsSlots > 0
+            ? "{$slotCount} term-slots ({$currentSlots} current, {$arrearsSlots} past arrears)"
+            : "{$slotCount} students";
+        $description = "Whole-School Term Clearance ({$scopeNote} @ ₦" . number_format($totalFee, 2) . "): {$session->name} ({$term->name})";
 
         app(WalletService::class)->debitSchoolWalletOrFail(
             $schoolId,
@@ -1968,8 +2405,8 @@ $unpaid = StudentBillingEntitlement::query()
             $referenceId
         );
 
-        foreach ($unpaidStudents as $student) {
-            $ent = $this->ensureEntitlement($schoolId, $student->id, $sessionId, $termId);
+        foreach ($unpaidItems as $item) {
+            $ent = $item['entitlement'];
             $ent->update([
                 'status' => 'paid',
                 'source' => 'wallet',
@@ -1977,7 +2414,7 @@ $unpaid = StudentBillingEntitlement::query()
                 'grace_until' => null,
                 'meta' => array_merge($ent->meta ?: [], [
                     'cleared_via' => 'wallet_school_term_bulk',
-                    'fee_amount' => $feePerStudent,
+                    'fee_amount' => $item['fee'],
                     'cleared_by' => $actorId,
                     'cleared_at' => now()->toIso8601String(),
                     'reference_id' => $referenceId,
@@ -1989,8 +2426,11 @@ $unpaid = StudentBillingEntitlement::query()
 
         return [
             'success' => true,
-            'message' => "Successfully cleared {$count} students for {$session->name} {$term->name}.",
+            'message' => "Successfully cleared {$count} student(s) ({$slotCount} term-slot(s)) for {$session->name} {$term->name}.",
             'cleared_count' => $count,
+            'cleared_slots' => $slotCount,
+            'current_slots' => $currentSlots,
+            'arrears_slots' => $arrearsSlots,
             'total_fee' => $totalFee,
             'fee_per_student' => $feePerStudent,
             'wallet_balance' => (float) ($wallet?->balance ?? 0),
@@ -2013,12 +2453,16 @@ $unpaid = StudentBillingEntitlement::query()
             ->where('status', 1)
             ->get();
 
+        $feeMap = $this->studentLevelPriceMap($schoolId, $students->pluck('level_id'));
         $unpaidSlots = [];
+        $totalFee = 0.0;
         foreach ($terms as $term) {
             foreach ($students as $student) {
                 $ent = $this->ensureEntitlement($schoolId, $student->id, $sessionId, $term->id);
                 if (!in_array($ent->status, ['paid', 'override'], true)) {
-                    $unpaidSlots[] = ['student' => $student, 'term' => $term, 'entitlement' => $ent];
+                    $studentFee = (float) ($feeMap[(int) ($student->level_id ?? 0)] ?? $feePerStudent);
+                    $unpaidSlots[] = ['student' => $student, 'term' => $term, 'entitlement' => $ent, 'fee' => $studentFee];
+                    $totalFee += $studentFee;
                 }
             }
         }
@@ -2035,10 +2479,10 @@ $unpaid = StudentBillingEntitlement::query()
             ];
         }
 
-        $totalFee = $slotCount * $feePerStudent;
+        $totalFee = round($totalFee, 2);
         $referenceId = 'clear_sch_s_' . $sessionId . '_' . Str::random(6);
         $termNames = $terms->pluck('name')->join(', ');
-        $description = "Full Academic Session Clearance ({$slotCount} term-slots @ ₦" . number_format($feePerStudent, 2) . "): {$session->name} ({$termNames})";
+        $description = "Full Academic Session Clearance ({$slotCount} term-slots @ ₦" . number_format($totalFee, 2) . "): {$session->name} ({$termNames})";
 
         app(WalletService::class)->debitSchoolWalletOrFail(
             $schoolId,
@@ -2057,7 +2501,7 @@ $unpaid = StudentBillingEntitlement::query()
                 'grace_until' => null,
                 'meta' => array_merge($ent->meta ?: [], [
                     'cleared_via' => 'wallet_school_session_bulk',
-                    'fee_amount' => $feePerStudent,
+                    'fee_amount' => $slot['fee'],
                     'cleared_by' => $actorId,
                     'cleared_at' => now()->toIso8601String(),
                     'reference_id' => $referenceId,
@@ -2088,52 +2532,93 @@ $unpaid = StudentBillingEntitlement::query()
         $activeStudentIds = $activeStudents->pluck('id');
         $totalStudents = $activeStudentIds->count();
         $feePerStudent = (float) $this->pricePerStudentForSchool($schoolId);
+        $feeMap = $this->studentLevelPriceMap($schoolId, $activeStudents->pluck('level_id'));
+        $studentFeeById = [];
+        foreach ($activeStudents as $st) {
+            $studentFeeById[(int) $st->id] = (float) ($feeMap[(int) ($st->level_id ?? 0)] ?? $feePerStudent);
+        }
+        $allStudentsOneTermFee = array_sum($studentFeeById);
+
         $wallet = DB::table('wallets')->where('school_id', $schoolId)->first();
         $walletBalance = (float) ($wallet?->balance ?? 0);
 
+        $clearedIdsForTerm = collect();
         $clearedCount = 0;
         $pendingCount = $totalStudents;
+        $currentTermFee = $allStudentsOneTermFee;
+        $legacy = $this->legacySubscriptionProtection($schoolId);
 
         if ($sessionId && $termId && $activeStudentIds->isNotEmpty()) {
-            $rawCleared = StudentBillingEntitlement::where('school_id', $schoolId)
+            $this->ensurePastActivityEntitlements($schoolId, (int) $sessionId, (int) $termId, $activeStudentIds->all());
+
+            if (! $legacy['active']) {
+                $existingCurrentIds = StudentBillingEntitlement::where('school_id', $schoolId)
+                    ->where('session_id', $sessionId)
+                    ->where('term_id', $termId)
+                    ->whereIn('student_id', $activeStudentIds)
+                    ->pluck('student_id')
+                    ->all();
+                foreach (array_diff($activeStudentIds->all(), $existingCurrentIds) as $missingStId) {
+                    $this->ensureEntitlement($schoolId, (int) $missingStId, (int) $sessionId, (int) $termId);
+                }
+            }
+
+            $clearedIdsForTerm = StudentBillingEntitlement::where('school_id', $schoolId)
                 ->where('session_id', $sessionId)
                 ->where('term_id', $termId)
                 ->whereIn('student_id', $activeStudentIds)
                 ->whereIn('status', ['paid', 'override'])
                 ->distinct('student_id')
-                ->count('student_id');
+                ->pluck('student_id');
 
-            $clearedCount = min($totalStudents, $rawCleared);
+            $clearedSet = array_flip($clearedIdsForTerm->map(fn ($id) => (int) $id)->all());
+            $clearedCount = min($totalStudents, $clearedIdsForTerm->count());
             $pendingCount = max(0, $totalStudents - $clearedCount);
+            $currentTermFee = 0.0;
+            foreach ($studentFeeById as $stId => $stFee) {
+                if (! isset($clearedSet[$stId])) {
+                    $currentTermFee += $stFee;
+                }
+            }
         }
 
         $terms = Term::where('school_id', $schoolId)->whereNull('archived_at')->orderBy('id')->get();
         $termsCount = $terms->count();
 
         $sessionPendingSlots = 0;
+        $sessionClearanceFee = 0.0;
         if ($sessionId && $terms->isNotEmpty() && $activeStudentIds->isNotEmpty()) {
             foreach ($terms as $t) {
-                $termCleared = StudentBillingEntitlement::where('school_id', $schoolId)
+                $termClearedIds = StudentBillingEntitlement::where('school_id', $schoolId)
                     ->where('session_id', $sessionId)
                     ->where('term_id', $t->id)
                     ->whereIn('student_id', $activeStudentIds)
                     ->whereIn('status', ['paid', 'override'])
                     ->distinct('student_id')
-                    ->count('student_id');
-                $sessionPendingSlots += max(0, $totalStudents - min($totalStudents, $termCleared));
+                    ->pluck('student_id');
+                $termClearedSet = array_flip($termClearedIds->map(fn ($id) => (int) $id)->all());
+                $sessionPendingSlots += max(0, $totalStudents - min($totalStudents, $termClearedIds->count()));
+                foreach ($studentFeeById as $stId => $stFee) {
+                    if (! isset($termClearedSet[$stId])) {
+                        $sessionClearanceFee += $stFee;
+                    }
+                }
             }
         } else {
             $sessionPendingSlots = $totalStudents * max(1, $termsCount);
+            $sessionClearanceFee = $allStudentsOneTermFee * max(1, $termsCount);
         }
 
         $pastArrearsSlots = 0;
+        $pastArrearsFee = 0.0;
+        $pastArrearsStudentIds = collect();
         if ($activeStudentIds->isNotEmpty()) {
             if ($sessionId && $termId) {
                 foreach ($activeStudentIds as $stId) {
                     $this->autoWaiveZeroActivityPastEntitlements($schoolId, (int) $stId, (int) $sessionId, (int) $termId);
                 }
             }
-            $pastArrearsSlots = StudentBillingEntitlement::where('school_id', $schoolId)
+            $pastArrearsRows = StudentBillingEntitlement::where('school_id', $schoolId)
                 ->whereIn('student_id', $activeStudentIds)
                 ->whereNotIn('status', ['paid', 'override'])
                 ->where(function ($q) use ($sessionId, $termId) {
@@ -2145,8 +2630,19 @@ $unpaid = StudentBillingEntitlement::query()
                           });
                     }
                 })
-                ->count();
+                ->get(['id', 'student_id']);
+            $pastArrearsSlots = $pastArrearsRows->count();
+            foreach ($pastArrearsRows as $row) {
+                $pastArrearsFee += $studentFeeById[(int) $row->student_id] ?? $feePerStudent;
+            }
+            $pastArrearsStudentIds = $pastArrearsRows->pluck('student_id')->unique()->values();
         }
+        $currentTermFee = round($currentTermFee, 2);
+        $sessionClearanceFee = round($sessionClearanceFee, 2);
+        $pastArrearsFee = round($pastArrearsFee, 2);
+        $pastArrearsStudentsCount = $pastArrearsStudentIds->count();
+        $fullyClearedCount = $clearedIdsForTerm->diff($pastArrearsStudentIds)->count();
+        $pendingWithArrearsCount = max(0, $totalStudents - $fullyClearedCount);
 
         $policy = $this->policy();
         $minCoveragePercent = (int) ($policy->online_minimum_coverage_percent ?? 70);
@@ -2167,24 +2663,27 @@ $unpaid = StudentBillingEntitlement::query()
             'total_students' => $totalStudents,
             'cleared_count' => $clearedCount,
             'pending_count' => $pendingCount,
+            'fully_cleared_count' => $fullyClearedCount,
+            'pending_with_arrears_count' => $pendingWithArrearsCount,
+            'past_arrears_students_count' => $pastArrearsStudentsCount,
             'terms_count' => $termsCount,
             'fee_per_student' => $feePerStudent,
-            'current_term_fee' => $pendingCount * $feePerStudent,
-            'term_clearance_fee' => $pendingCount * $feePerStudent,
-            'session_clearance_fee' => $sessionPendingSlots * $feePerStudent,
+            'current_term_fee' => $currentTermFee,
+            'term_clearance_fee' => $currentTermFee,
+            'session_clearance_fee' => $sessionClearanceFee,
             'session_pending_slots' => $sessionPendingSlots,
             'past_arrears_slots' => $pastArrearsSlots,
-            'past_arrears_fee' => $pastArrearsSlots * $feePerStudent,
-            'total_term_payable' => ($pendingCount * $feePerStudent) + ($pastArrearsSlots * $feePerStudent),
-            'total_session_payable' => ($sessionPendingSlots * $feePerStudent) + ($pastArrearsSlots * $feePerStudent),
+            'past_arrears_fee' => $pastArrearsFee,
+            'total_term_payable' => round($currentTermFee + $pastArrearsFee, 2),
+            'total_session_payable' => round($sessionClearanceFee + $pastArrearsFee, 2),
             'wallet_balance' => $walletBalance,
             'minimum_coverage_percent' => 0,
             'minimum_students_required' => 1,
-            'minimum_payment_amount' => $totalStudents > 10 ? 5000 : 0,
+            'minimum_payment_amount' => $pendingWithArrearsCount > 10 ? 5000 : 0,
             'is_minimum_coverage_met' => true,
             'shortfall_students' => 0,
             'shortfall_fee' => 0,
-            'min_quota_fee' => $totalStudents > 10 ? 5000 : 0,
+            'min_quota_fee' => $pendingWithArrearsCount > 10 ? 5000 : 0,
             'coverage_percent' => $coveragePercent,
             'session_id' => $sessionId,
             'term_id' => $termId,
@@ -2195,23 +2694,51 @@ $unpaid = StudentBillingEntitlement::query()
     }
 
     /**
-     * Retrieve all active student IDs who are unpaid for the specified session and term across all pages.
+     * Retrieve all active student IDs who are unpaid for the specified session and term (or owe past arrears) across all pages.
      */
     public function unpaidStudentIdsForPeriod(int $schoolId, int $sessionId, int $termId, ?int $limit = null): array
     {
+        $activeIds = $this->applyActiveStudentFilter(User::query()->where('school_id', $schoolId))
+            ->orderBy('level_id')
+            ->orderBy('firstname')
+            ->orderBy('surname')
+            ->pluck('id');
+
+        if ($activeIds->isEmpty()) {
+            return [];
+        }
+
+        if ($sessionId && $termId) {
+            foreach ($activeIds as $stId) {
+                $this->autoWaiveZeroActivityPastEntitlements($schoolId, (int) $stId, $sessionId, $termId);
+            }
+        }
+
         $alreadyClearedIds = StudentBillingEntitlement::query()
             ->where('school_id', $schoolId)
             ->where('session_id', $sessionId)
             ->where('term_id', $termId)
             ->whereIn('status', ['paid', 'override'])
-            ->pluck('student_id')
-            ->toArray();
+            ->pluck('student_id');
 
-        $query = User::query()
+        $arrearsStudentIds = StudentBillingEntitlement::query()
             ->where('school_id', $schoolId)
-            ->whereRaw('LOWER(role) = ?', ['student'])
-            ->where('status', 1)
-            ->whereNotIn('id', $alreadyClearedIds)
+            ->whereIn('student_id', $activeIds)
+            ->whereNotIn('status', ['paid', 'override'])
+            ->where(function ($q) use ($sessionId, $termId) {
+                $q->where('session_id', '<', $sessionId)
+                  ->orWhere(function ($sub) use ($sessionId, $termId) {
+                      $sub->where('session_id', '=', $sessionId)
+                          ->where('term_id', '<', $termId);
+                  });
+            })
+            ->distinct()
+            ->pluck('student_id');
+
+        $fullyClearedIds = $alreadyClearedIds->diff($arrearsStudentIds)->toArray();
+
+        $query = $this->applyActiveStudentFilter(User::query()->where('school_id', $schoolId))
+            ->whereNotIn('id', $fullyClearedIds)
             ->orderBy('level_id')
             ->orderBy('firstname')
             ->orderBy('surname');
@@ -2255,7 +2782,7 @@ $unpaid = StudentBillingEntitlement::query()
 
     /**
      * Validate clearance policy: flexible individual student selection.
-     * For schools with more than 10 students, the minimum clearance selection must not be less than ₦5,000.
+     * For schools with more than 10 owing active students, the minimum clearance selection must not be less than ₦5,000.
      */
     public function validateMinimumCoverageForClearance(
         int $schoolId,
@@ -2274,24 +2801,26 @@ $unpaid = StudentBillingEntitlement::query()
         }
 
         $feePerStudent = (float) $this->pricePerStudentForSchool($schoolId);
-        $totalActiveStudents = User::where('school_id', $schoolId)
-            ->whereRaw('LOWER(role) = ?', ['student'])
-            ->where('status', 1)
-            ->count();
+        $totalActiveStudents = $this->activeStudents($schoolId)->count();
+        $resolvedTermId = $termId ?: (int) ($this->currentPeriod($schoolId)[1]?->id ?? 0);
+        $owingStudentsCount = $resolvedTermId > 0
+            ? count($this->unpaidStudentIdsForPeriod($schoolId, $sessionId, $resolvedTermId))
+            : $totalActiveStudents;
 
-        // Flexible policy: if school has more than 10 students, minimum selection fee is ₦5,000
+        // Flexible policy: if more than 10 active students are currently owing, minimum selection fee is ₦5,000
         $minThreshold = 5000;
         $totalEstimatedFee = $selectedCount * $feePerStudent;
 
-        if ($totalActiveStudents > 10 && $totalEstimatedFee < $minThreshold) {
+        if ($owingStudentsCount > 10 && $totalEstimatedFee < $minThreshold) {
             $minStudentsNeeded = (int) ceil($minThreshold / max(1, $feePerStudent));
             return [
                 'allowed' => false,
                 'minimum_coverage_percent' => 0,
                 'min_payment_threshold' => $minThreshold,
                 'selected_count' => $selectedCount,
+                'owing_students_count' => $owingStudentsCount,
                 'min_students_needed' => $minStudentsNeeded,
-                'message' => "Flexible Platform Policy: For schools with more than 10 active students, the minimum clearance selection is ₦" . number_format($minThreshold) . ". You selected {$selectedCount} student(s) totaling ₦" . number_format($totalEstimatedFee) . ". Please select at least {$minStudentsNeeded} student(s) to reach the ₦" . number_format($minThreshold) . " minimum.",
+                'message' => "Flexible Platform Policy: Because {$owingStudentsCount} active students are currently owing, the minimum clearance selection is ₦" . number_format($minThreshold) . ". You selected {$selectedCount} student(s) totaling ₦" . number_format($totalEstimatedFee) . ". Please select at least {$minStudentsNeeded} student(s) to reach the ₦" . number_format($minThreshold) . " minimum.",
             ];
         }
 
@@ -2299,6 +2828,7 @@ $unpaid = StudentBillingEntitlement::query()
             'allowed' => true,
             'minimum_coverage_percent' => 0,
             'total_active_students' => $totalActiveStudents,
+            'owing_students_count' => $owingStudentsCount,
             'min_students_required' => 1,
             'selected_count' => $selectedCount,
             'is_already_satisfied' => true,
@@ -2322,11 +2852,9 @@ $unpaid = StudentBillingEntitlement::query()
         $session = AcademicSession::where('school_id', $schoolId)->findOrFail($sessionId);
         $school = SchoolSetting::findOrFail($schoolId);
 
-        $students = User::where('school_id', $schoolId)
-            ->whereIn('id', $studentIds)
-            ->whereRaw('LOWER(role) = ?', ['student'])
-            ->where('status', 1)
-            ->get();
+        $students = $this->applyActiveStudentFilter(
+            User::where('school_id', $schoolId)->whereIn('id', $studentIds)
+        )->get();
 
         if ($students->isEmpty()) {
             throw new \RuntimeException('No active students found from the selection.');
@@ -2600,9 +3128,7 @@ $unpaid = StudentBillingEntitlement::query()
             ->orderBy('name')
             ->get(['id', 'name']);
 
-        $query = User::where('school_id', $schoolId)
-            ->whereRaw('LOWER(role) = ?', ['student'])
-            ->where('status', 1);
+        $query = $this->applyActiveStudentFilter(User::where('school_id', $schoolId));
 
         if ($classId) {
             $query->where('level_id', $classId);
@@ -2625,7 +3151,22 @@ $unpaid = StudentBillingEntitlement::query()
             ->orderBy('firstname')
             ->get(['id', 'firstname', 'surname', 'reg_no', 'level_id']);
 
-        if ($sessionId && $termId) {
+        if ($sessionId && $termId && $allMatchingStudents->isNotEmpty()) {
+            $matchingIds = $allMatchingStudents->pluck('id')->all();
+            $this->ensurePastActivityEntitlements($schoolId, (int) $sessionId, (int) $termId, $matchingIds);
+
+            if (! $this->legacySubscriptionProtection($schoolId)['active']) {
+                $existingCurrentIds = StudentBillingEntitlement::where('school_id', $schoolId)
+                    ->where('session_id', $sessionId)
+                    ->where('term_id', $termId)
+                    ->whereIn('student_id', $matchingIds)
+                    ->pluck('student_id')
+                    ->all();
+                foreach (array_diff($matchingIds, $existingCurrentIds) as $missingStId) {
+                    $this->ensureEntitlement($schoolId, (int) $missingStId, (int) $sessionId, (int) $termId);
+                }
+            }
+
             foreach ($allMatchingStudents as $mStudent) {
                 $this->autoWaiveZeroActivityPastEntitlements($schoolId, (int) $mStudent->id, (int) $sessionId, (int) $termId);
             }
@@ -2665,6 +3206,7 @@ $unpaid = StudentBillingEntitlement::query()
         $roster = [];
         $totalClearedCount = 0;
         $totalUnpaidCount = 0;
+        $totalArrearsStudentsCount = 0;
 
         foreach ($allMatchingStudents as $std) {
             $stdEnts = $entitlements->get($std->id, collect());
@@ -2682,21 +3224,6 @@ $unpaid = StudentBillingEntitlement::query()
             }
             $isSessionPaid = ($termsCount > 0 && $paidTermsCount >= $termsCount);
 
-            if ($isTermPaid) {
-                $totalClearedCount++;
-            } else {
-                $totalUnpaidCount++;
-            }
-
-            if ($statusFilter === 'paid' && !$isTermPaid) {
-                continue;
-            }
-            if ($statusFilter === 'unpaid' && $isTermPaid) {
-                continue;
-            }
-
-            $className = $std->level?->name ?? 'Unassigned';
-
             $pastEnts = $pastArrearsEntitlements->get($std->id, collect());
             $arrearsBreakdown = $pastEnts->map(function ($ent) use ($feePerStudent) {
                 $sName = $ent->session_name ?: "Session #{$ent->session_id}";
@@ -2713,6 +3240,29 @@ $unpaid = StudentBillingEntitlement::query()
             })->values()->all();
 
             $arrearsCount = count($arrearsBreakdown);
+            $hasPastArrears = $arrearsCount > 0;
+            $hasPendingPayment = !$isTermPaid || $hasPastArrears;
+            $isFullyCleared = $isTermPaid && !$hasPastArrears;
+
+            if ($hasPastArrears) {
+                $totalArrearsStudentsCount++;
+            }
+
+            if ($isFullyCleared) {
+                $totalClearedCount++;
+            } else {
+                $totalUnpaidCount++;
+            }
+
+            if ($statusFilter === 'paid' && $hasPendingPayment) {
+                continue;
+            }
+            if ($statusFilter === 'unpaid' && !$hasPendingPayment) {
+                continue;
+            }
+
+            $className = $std->level?->name ?? 'Unassigned';
+
             $previousOutstandingBalance = $arrearsCount * $feePerStudent;
             $currentTermFee = $isTermPaid ? 0.0 : $feePerStudent;
             $totalAmountPayable = $currentTermFee + $previousOutstandingBalance;
@@ -2725,13 +3275,15 @@ $unpaid = StudentBillingEntitlement::query()
                 'reg_no' => $std->reg_no,
                 'class_id' => (int) $std->level_id,
                 'class_name' => $className,
-                'status' => $termStatus,
+                'status' => $hasPendingPayment ? ($isTermPaid ? 'arrears_due' : $termStatus) : 'paid',
                 'is_term_cleared' => $isTermPaid,
                 'is_session_cleared' => $isSessionPaid,
+                'is_fully_cleared' => $isFullyCleared,
+                'has_pending_payment' => $hasPendingPayment,
                 'paid_terms_count' => $paidTermsCount,
                 'total_terms_count' => $termsCount,
                 'arrears_terms_count' => $arrearsCount,
-                'has_past_arrears' => $arrearsCount > 0,
+                'has_past_arrears' => $hasPastArrears,
                 'total_unpaid_slots' => $totalUnpaidSlots,
                 'total_fee_required' => $totalAmountPayable,
                 'current_term_fee' => $currentTermFee,
@@ -2765,6 +3317,7 @@ $unpaid = StudentBillingEntitlement::query()
                 'total_matching' => count($allMatchingStudents),
                 'cleared_count' => $totalClearedCount,
                 'unpaid_count' => $totalUnpaidCount,
+                'past_arrears_students_count' => $totalArrearsStudentsCount,
                 'fee_per_student' => $feePerStudent,
                 'session_fee_per_student' => $feePerStudent * $termsCount,
                 'terms_count' => $termsCount,

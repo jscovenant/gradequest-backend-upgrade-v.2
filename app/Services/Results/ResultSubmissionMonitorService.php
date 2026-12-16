@@ -2,9 +2,12 @@
 
 namespace App\Services\Results;
 
+use App\Models\AcademicSession;
 use App\Models\ResultBatch;
 use App\Models\ResultSubmissionMonitor;
+use App\Models\StudentResultV2;
 use App\Models\TeacherEnrollment;
+use App\Models\Term;
 use App\Models\User;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -25,11 +28,24 @@ class ResultSubmissionMonitorService
             ->where('enroll', 1)
             ->value('user_id');
 
+        $academicSessionId = $batch->session
+            ? AcademicSession::where('school_id', $batch->school_id)
+                ->where('name', $batch->session)
+                ->value('id')
+            : null;
+
+        $termId = $batch->term
+            ? Term::where('school_id', $batch->school_id)
+                ->where('name', $batch->term)
+                ->value('id')
+            : null;
+
         $students = User::query()
+            ->with(['level.section', 'department'])
             ->where('school_id', $batch->school_id)
-            ->where('role', 'Student')
+            ->whereRaw('LOWER(role) = ?', ['student'])
             ->where('level_id', $batch->class_id)
-            ->where('status', 1)
+            ->activeStudent()
             ->get();
 
         $expectedStudents = $students->count();
@@ -40,9 +56,17 @@ class ResultSubmissionMonitorService
         $studentBreakdown = [];
 
         foreach ($students as $student) {
-            $expectedSubjects = $this->getExpectedSubjects($batch->school_id, $student->department_id);
-            $expectedCount = $expectedSubjects->count();
-            $expectedSubjectRows += $expectedCount;
+            $expectedSubjects = $this->getExpectedSubjects(
+                $student,
+                $academicSessionId ? (int) $academicSessionId : null,
+                $termId ? (int) $termId : null
+            );
+            $expectedSubjectIds = $expectedSubjects
+                ->pluck('id')
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
 
             $studentResult = DB::table('student_results_v2')
                 ->where('batch_id', $batch->id)
@@ -50,6 +74,9 @@ class ResultSubmissionMonitorService
                 ->first();
 
             if (!$studentResult) {
+                $expectedCount = count($expectedSubjectIds);
+                $expectedSubjectRows += $expectedCount;
+
                 $studentBreakdown[] = [
                     'student_id' => $student->id,
                     'student_name' => trim(($student->firstname ?? '') . ' ' . ($student->surname ?? '')),
@@ -65,9 +92,28 @@ class ResultSubmissionMonitorService
                 ->where('student_result_id', $studentResult->id)
                 ->get();
 
-            $filledRows = $subjectRows->filter(function ($row) {
-                return $this->rowHasMeaningfulScore($row);
-            });
+            $explicitNotOfferingIds = $subjectRows
+                ->filter(fn ($row) => !empty($row->not_offering))
+                ->pluck('subject_id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+
+            $effectiveExpectedIds = array_values(array_diff($expectedSubjectIds, $explicitNotOfferingIds));
+            $expectedCount = count($effectiveExpectedIds);
+            $expectedSubjectRows += $expectedCount;
+
+            $filledRows = empty($effectiveExpectedIds)
+                ? collect()
+                : $subjectRows->filter(function ($row) use ($effectiveExpectedIds) {
+                    if (!empty($row->not_offering)) {
+                        return false;
+                    }
+                    if (!in_array((int) $row->subject_id, $effectiveExpectedIds, true)) {
+                        return false;
+                    }
+
+                    return $this->rowHasMeaningfulScore($row);
+                });
 
             $filledCount = $filledRows->count();
             $completedSubjectRows += $filledCount;
@@ -125,38 +171,15 @@ class ResultSubmissionMonitorService
         );
     }
 
-    private function getExpectedSubjects(int $schoolId, ?int $departmentId): Collection
+    private function getExpectedSubjects(User $student, ?int $academicSessionId, ?int $termId): Collection
     {
-        if (!$departmentId) {
-            return collect();
-        }
-
-        $subjects = $this->subjectService->subjectsForDepartment($schoolId, $departmentId);
+        $subjects = $this->subjectService->subjectsForStudent($student, $academicSessionId, $termId);
 
         return $subjects instanceof Collection ? $subjects : collect($subjects);
     }
 
     private function rowHasMeaningfulScore(object $row): bool
     {
-        $hasExam = $this->hasNumericLikeValue($row->exam ?? null);
-        $hasTotal = $this->hasNumericLikeValue($row->total ?? null);
-        $hasCa = !empty($row->ca_raw);
-
-        return $hasExam || $hasTotal || $hasCa;
-    }
-
-    private function hasNumericLikeValue(mixed $value): bool
-    {
-        if ($value === null) {
-            return false;
-        }
-
-        $value = trim((string) $value);
-
-        if ($value === '') {
-            return false;
-        }
-
-        return is_numeric($value);
+        return StudentResultV2::hasTeacherEnteredSubjectScore($row);
     }
 }

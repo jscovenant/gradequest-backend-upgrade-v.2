@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\Backend;
 
 use App\Http\Controllers\Controller;
-use App\Models\AcademicSession;
 use App\Models\Term;
 use App\Services\AcademicSetupArchiveService;
 use App\Services\SchoolBillingService;
@@ -22,7 +21,8 @@ class TermController extends Controller
         $terms = Term::where('school_id', $auth->school_id)
                      ->when($request->boolean('archived'), fn ($query) => $query->whereNotNull('archived_at'))
                      ->when(!$request->boolean('archived') && !$request->boolean('include_archived'), fn ($query) => $query->whereNull('archived_at'))
-                     ->latest()
+                     ->orderByRaw("CASE WHEN LOWER(COALESCE(status, '')) = 'active' THEN 0 ELSE 1 END")
+                     ->orderBy('id')
                      ->get();
 
         return response()->json($terms);
@@ -167,20 +167,11 @@ class TermController extends Controller
         $term->status = 'Active';
         $term->save();
 
-        $session = AcademicSession::where('school_id', $schoolId)
-            ->whereNull('archived_at')
-            ->where('is_current', 1)
-            ->orderByDesc('id')
-            ->first()
-            ?: AcademicSession::where('school_id', $schoolId)
-                ->whereNull('archived_at')
-                ->where('status', 'Active')
-                ->orderByDesc('id')
-                ->first();
-
-        if ($session) {
-            app(SchoolBillingService::class)->billingPeriodFor($schoolId, $session, $term, Auth::id(), 'term_activated');
-        }
+        app(SchoolBillingService::class)->syncActivePeriodBilling(
+            (int) $schoolId,
+            Auth::id(),
+            'term_activated'
+        );
     
         return response()->json(['message' => 'Term set as active']);
     }

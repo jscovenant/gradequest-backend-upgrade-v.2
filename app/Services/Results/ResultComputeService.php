@@ -57,6 +57,7 @@ class ResultComputeService
                 ->pluck('ca_total', 'subject_result_id');
 
         $gradingRules = $this->gradingRules((int) $batch->school_id);
+        $fullCbtPackage = app(\App\Services\CbtAccessService::class)->hasFullCbtPackage((int) $batch->school_id);
         $studentsByResultId = $studentResults->keyBy('id');
         $totalsByStudentResult = [];
         $subjectScores = [];
@@ -68,6 +69,7 @@ class ResultComputeService
             $assessmentScores,
             $subjectRows,
             $gradingRules,
+            $fullCbtPackage,
             $studentsByResultId,
             &$totalsByStudentResult,
             &$subjectScores,
@@ -75,11 +77,52 @@ class ResultComputeService
         ) {
             foreach ($subjectRows as $row) {
                 $student = $studentsByResultId->get($row->student_result_id);
-                $caTotal = $assessmentScores->has($row->id)
+                $hasAssessmentRows = $assessmentScores->has($row->id);
+                $hasCaRaw = $this->hasNumericCaRaw($row->ca_raw);
+                $caTotal = $hasAssessmentRows
                     ? $this->toFloat($assessmentScores->get($row->id))
                     : $this->sumCaRaw($row->ca_raw);
+                $hasCaEntries = $hasAssessmentRows || $hasCaRaw || $caTotal > 0;
 
-                $exam = $this->toFloat($row->exam);
+                $isAbsent = strtoupper((string) ($row->grade ?? '')) === 'ABS'
+                    || strcasecmp((string) ($row->remark ?? ''), 'Absent') === 0;
+
+                $hasCbtOrTheory = $fullCbtPackage && (
+                    (property_exists($row, 'cbt_obj') && $row->cbt_obj !== null)
+                    || (property_exists($row, 'theory') && $row->theory !== null)
+                );
+                $hasExamScore = $hasCbtOrTheory || ($row->exam !== null && $row->exam !== '' && is_numeric($row->exam));
+
+                if (! $isAbsent && ! $hasCaEntries && ! $hasExamScore) {
+                    DB::table('subject_results_v2')->where('id', $row->id)->delete();
+                    continue;
+                }
+
+                if ($isAbsent) {
+                    $total = $hasCaEntries ? round($caTotal, 2) : null;
+                    DB::table('subject_results_v2')
+                        ->where('id', $row->id)
+                        ->update([
+                            'ca_total' => $caTotal,
+                            'exam' => null,
+                            'total' => $total,
+                            'grade' => 'ABS',
+                            'remark' => 'Absent',
+                            'computed_at' => now(),
+                            'updated_at' => now(),
+                        ]);
+
+                    if ($total !== null) {
+                        $totalsByStudentResult[$row->student_result_id][] = $total;
+                        $subjectScores[(int) $row->subject_id][$row->id] = $total;
+                    }
+                    $computedSubjectRows++;
+                    continue;
+                }
+
+                $exam = $hasCbtOrTheory
+                    ? round($this->toFloat($row->cbt_obj ?? 0) + $this->toFloat($row->theory ?? 0), 2)
+                    : $this->toFloat($row->exam);
                 $total = round($caTotal + $exam, 2);
                 $usesGrading = $student ? ($student->uses_grading_scale ?? true) : true;
                 $grade = $this->resolveGrade($total, $student?->section_id, $student?->section_name, (bool) $usesGrading, $gradingRules);
@@ -254,6 +297,24 @@ class ResultComputeService
             $score >= 40 => ['grade' => 'E', 'remark' => 'Pass'],
             default => ['grade' => 'F', 'remark' => 'Fail'],
         };
+    }
+
+    private function hasNumericCaRaw($value): bool
+    {
+        if ($value === null || $value === '') {
+            return false;
+        }
+
+        if (is_numeric($value)) {
+            return true;
+        }
+
+        $decoded = is_string($value) ? json_decode($value, true) : $value;
+        if (! is_array($decoded)) {
+            return false;
+        }
+
+        return collect($decoded)->flatten()->contains(fn ($score) => $score !== null && $score !== '' && is_numeric($score));
     }
 
     private function sumCaRaw($value): float

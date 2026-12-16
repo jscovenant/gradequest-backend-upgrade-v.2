@@ -17,6 +17,7 @@ use App\Services\WelcomeWalletCreditService;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\DB;
 use App\Models\SchoolTermsAcceptance;
+use App\Services\SchoolBillingService;
 
 class ActivationController extends Controller
 {
@@ -100,6 +101,12 @@ public function verifyEmailCode(Request $request)
                 // set this session current
                 $session->is_current = 1;
                 $session->save();
+
+                app(SchoolBillingService::class)->syncActivePeriodBilling(
+                    (int) $auth->school_id,
+                    $auth->id,
+                    'session_activated'
+                );
             }
 
             return response()->json([
@@ -162,6 +169,12 @@ public function verifyEmailCode(Request $request)
 
                 $term->status = 'Active';
                 $term->save();
+
+                app(SchoolBillingService::class)->syncActivePeriodBilling(
+                    (int) $auth->school_id,
+                    $auth->id,
+                    'term_activated'
+                );
             }
 
             return response()->json([

@@ -7,6 +7,7 @@ use App\Models\Department;
 use App\Models\Section;
 use App\Models\StudentClass;
 use App\Models\Subject;
+use App\Services\Results\ResultComputeService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -126,6 +127,7 @@ class SubjectOfferingController extends Controller
         abort_unless($studentExists, 404, 'Student not found.');
 
         $data = $request->validate([
+            'batch_id' => ['nullable', 'integer'],
             'overrides' => ['array'],
             'overrides.*.subject_id' => ['required', 'integer', Rule::exists('subjects', 'id')->where('school_id', $schoolId)],
             'overrides.*.action' => ['required', 'in:include,exclude'],
@@ -134,7 +136,25 @@ class SubjectOfferingController extends Controller
             'overrides.*.reason' => ['nullable', 'string', 'max:255'],
         ]);
 
-        DB::transaction(function () use ($schoolId, $studentId, $data) {
+        $batchId = ! empty($data['batch_id']) ? (int) $data['batch_id'] : null;
+        if ($batchId) {
+            $batchRow = DB::table('result_batches')
+                ->where('id', $batchId)
+                ->where('school_id', $schoolId)
+                ->first();
+            abort_if(! $batchRow, 404, 'Result batch not found.');
+            abort_if(strtolower((string) $batchRow->status) === 'published', 422, 'Reopen the published batch before changing student subject exceptions.');
+        }
+
+        $excludeIds = collect($data['overrides'] ?? [])
+            ->where('action', 'exclude')
+            ->pluck('subject_id')
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+
+        DB::transaction(function () use ($schoolId, $studentId, $data, $batchId, $excludeIds) {
             DB::table('student_subject_overrides')
                 ->where('school_id', $schoolId)
                 ->where('student_id', $studentId)
@@ -154,7 +174,28 @@ class SubjectOfferingController extends Controller
                     'updated_at' => now(),
                 ]);
             }
+
+            if ($batchId && ! empty($excludeIds)) {
+                $srId = DB::table('student_results_v2')
+                    ->where('batch_id', $batchId)
+                    ->where('user_id', $studentId)
+                    ->value('id');
+                if ($srId) {
+                    $removedIds = DB::table('subject_results_v2')
+                        ->where('student_result_id', $srId)
+                        ->whereIn('subject_id', $excludeIds)
+                        ->pluck('id');
+                    if ($removedIds->isNotEmpty()) {
+                        DB::table('assessment_scores_v2')->whereIn('subject_result_id', $removedIds)->delete();
+                        DB::table('subject_results_v2')->whereIn('id', $removedIds)->delete();
+                    }
+                }
+            }
         });
+
+        if ($batchId) {
+            app(ResultComputeService::class)->computeBatch($batchId);
+        }
 
         return response()->json(['message' => 'Student subject exceptions saved.']);
     }

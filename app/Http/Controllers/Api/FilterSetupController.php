@@ -10,6 +10,7 @@ use App\Models\AcademicSession; // or Session (adjust if needed)
 use App\Models\Department;
 use App\Models\Section;
 use App\Models\TeacherEnrollment;
+use App\Models\TeacherSubject;
 use Illuminate\Support\Facades\Schema;
 
 class FilterSetupController extends Controller
@@ -17,49 +18,67 @@ class FilterSetupController extends Controller
     /**
      * Get student classes for logged-in school
      */
-     
-  
-public function studentClasses(Request $request)
-{
-    $user = $request->user();
-    $schoolId = $user->school_id;
+    public function studentClasses(Request $request)
+    {
+        $user = $request->user();
+        if (!$user) {
+            return response()->json(['classes' => []], 401);
+        }
 
-    $query = StudentClass::where('school_id', $schoolId)
-        ->whereNull('archived_at')
-        ->orderBy('name');
+        $schoolId = $user->school_id;
 
-    // ✅ If Teacher: strictly only classes assigned to this teacher
-    $roleNorm = strtolower((string) ($user->role ?? ''));
-    if (in_array($roleNorm, ['teacher', 'class_teacher', 'subject_teacher'], true)) {
-        $enrolledLevelIds = TeacherEnrollment::where(function ($q) use ($schoolId) {
-                $q->whereIn('school_id', [(int) $schoolId, 0])->orWhereNull('school_id');
-            })
-            ->where(function ($q) use ($user) {
-                $q->where('user_id', $user->id);
-                if (Schema::hasColumn('teacher_enrollments', 'teacher_id')) {
-                    $q->orWhere('teacher_id', $user->id);
+        $query = StudentClass::where('school_id', $schoolId)
+            ->whereNull('archived_at')
+            ->orderBy('name');
+
+        // ✅ If Teacher: strictly only classes assigned to this teacher
+        $roleNorm = strtolower((string) ($user->role ?? ''));
+        $enrolledLevelIds = [];
+        $isTeacherRole = in_array($roleNorm, ['teacher', 'class_teacher', 'subject_teacher'], true);
+
+        if ($isTeacherRole) {
+            $enrolledLevelIds = TeacherEnrollment::where(function ($q) use ($schoolId) {
+                    $q->whereIn('school_id', [(int) $schoolId, 0])->orWhereNull('school_id');
+                })
+                ->where(function ($q) use ($user) {
+                    $q->where('user_id', $user->id);
+                    if (Schema::hasColumn('teacher_enrollments', 'teacher_id')) {
+                        $q->orWhere('teacher_id', $user->id);
+                    }
+                })
+                ->where(function ($q) {
+                    $q->whereIn('enroll', ['1', 1, true])->orWhereNull('enroll');
+                })
+                ->pluck('level_id')
+                ->filter()
+                ->unique()
+                ->values()
+                ->toArray();
+
+            $isSubjectOnly = ($roleNorm === 'subject_teacher');
+            if ($isSubjectOnly) {
+                if (!empty($enrolledLevelIds)) {
+                    $query->whereIn('id', $enrolledLevelIds);
+                } else {
+                    $query->whereRaw('1 = 0'); // Subject teachers have 0 class teacher classes for result entry
                 }
-            })
-            ->where(function ($q) {
-                $q->whereIn('enroll', ['1', 1, true])->orWhereNull('enroll');
-            })
-            ->pluck('level_id')
-            ->filter()
-            ->unique()
-            ->values()
-            ->toArray();
+            } else {
+                $query->whereIn('id', $enrolledLevelIds ?: [0]);
+            }
+        }
 
-        $query->whereIn('id', $enrolledLevelIds);
+        $classes = $query->with('section:id,name')->get(['id', 'name', 'section_id']);
+
+        $isClassTeacher = !$isTeacherRole || (!empty($enrolledLevelIds) && $roleNorm !== 'subject_teacher');
+        $hasSubjectAssignments = TeacherSubject::where('teacher_id', (int) $user->id)->exists();
+
+        return response()->json([
+            'classes' => $classes,
+            'user_role' => $user->role,
+            'is_class_teacher' => $isClassTeacher,
+            'has_subject_assignments' => $hasSubjectAssignments,
+        ]);
     }
-
-    $classes = $query->get(['id', 'name']);
-
-    // ✅ return role too (frontend can show a helpful hint)
-    return response()->json([
-        'classes' => $classes,
-        'user_role' => $user->role,
-    ]);
-}
 
     /**
      * Get terms (can be school specific or global)
@@ -70,8 +89,9 @@ public function studentClasses(Request $request)
 
         $terms = Term::where('school_id', $schoolId)
             ->whereNull('archived_at')
-            ->orderBy('name')
-            ->get(['id', 'name']);
+            ->orderByRaw("CASE WHEN LOWER(COALESCE(status, '')) = 'active' THEN 0 ELSE 1 END")
+            ->orderBy('id')
+            ->get(['id', 'name', 'status']);
 
         return response()->json($terms);
     }

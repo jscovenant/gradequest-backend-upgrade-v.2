@@ -217,7 +217,13 @@ class PeopleExcelImportService
             if ($email !== '' && isset($seenEmails[$email])) $rowErrors[] = "Email {$email} appears more than once in this file.";
             if ($phone !== '' && isset($seenPhones[$phone])) $rowErrors[] = "Phone {$phone} appears more than once in this file.";
             if ($email !== '' && User::where('email', $email)->exists()) $rowErrors[] = "Email {$email} already exists.";
-            if ($phone !== '' && User::where('phone', $phone)->exists()) $rowErrors[] = "Phone {$phone} already exists.";
+            if ($phone !== '' && User::where('school_id', $schoolId)
+                ->whereRaw("LOWER(TRIM(role)) IN ('parent', 'guardian')")
+                ->where('status', 1)
+                ->where(fn ($q) => $q->where('phone', $phone)->orWhere('phone_normalized', $phone))
+                ->exists()) {
+                $rowErrors[] = "Phone {$phone} already exists for a parent in this school.";
+            }
 
             if ($email !== '') $seenEmails[$email] = true;
             if ($phone !== '') $seenPhones[$phone] = true;

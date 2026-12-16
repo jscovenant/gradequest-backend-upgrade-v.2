@@ -163,12 +163,15 @@ public function viewTeacher($id)
     
 public function StoreTeacher(Request $request)
 {
+    $isSubjectTeacher = in_array(strtolower((string) $request->role), ['subject_teacher', 'subject-teacher'], true)
+        || in_array(strtolower((string) $request->teacher_type), ['subject_teacher', 'subject'], true);
+
     $request->validate([
         'firstname' => 'required|string',
         'surname' => 'required|string',
         'photo' => 'nullable|image|mimes:jpeg,png,jpg,gif|max:2048',
-        'role' => 'required|string|max:255',
-        'level_id' => 'required',
+        'role' => 'nullable|string|max:255',
+        'level_id' => $isSubjectTeacher ? 'nullable' : 'required',
     ]);
 
     $auth = Auth::user();
@@ -188,6 +191,8 @@ public function StoreTeacher(Request $request)
     $randomPassword = Str::random(10);
     $hashedPassword = Hash::make($randomPassword);
 
+    $assignedRole = $isSubjectTeacher ? 'subject_teacher' : ($request->role ?: 'class_teacher');
+
     $user = new User();
     $user->firstname = $request->firstname;
     $user->surname = $request->surname;
@@ -198,7 +203,7 @@ public function StoreTeacher(Request $request)
     $user->sex = $request->sex;
     $user->school_id = $auth->school_id;
     $user->phone = $request->phone;
-    $user->role = $request->role;
+    $user->role = $assignedRole;
     $user->reg_no = $final_reg_no;
     $user->status = "1";
     $user->teacher_status = 'active';
@@ -213,21 +218,29 @@ public function StoreTeacher(Request $request)
     }
 
     $user->save();
-    $user->assignRole($request->role);
+    try {
+        $user->assignRole($assignedRole);
+    } catch (\Throwable $e) {
+        // Fallback if role is not registered in spatie permissions table
+    }
 
-    TeacherEnrollment::updateOrCreate(
-        [
-            'user_id' => $user->id,
-            'level_id' => $request->level_id,
-        ],
-        [
-            'enroll' => true,
-            'school_id' => $auth->school_id
-        ]
-    );
+    if (!empty($request->level_id)) {
+        TeacherEnrollment::updateOrCreate(
+            [
+                'user_id' => $user->id,
+                'level_id' => $request->level_id,
+            ],
+            [
+                'enroll' => true,
+                'school_id' => $auth->school_id
+            ]
+        );
+    }
 
     return response()->json([
-        'message' => 'Teacher registered and enrolled successfully.',
+        'message' => $isSubjectTeacher
+            ? 'Subject Teacher registered successfully. You can now assign subjects to them.'
+            : 'Teacher registered and enrolled successfully.',
         'user' => $user,
         'reg_no' => $final_reg_no
     ], 201);
@@ -344,6 +357,8 @@ public function editTeacher($id)
         return response()->json([
             'teacher' => $teacher,
             'level_id' => $teacher->teacherEnrollment->level_id ?? null,
+            'role' => $teacher->role,
+            'is_subject_teacher' => in_array(strtolower((string) $teacher->role), ['subject_teacher', 'subject-teacher'], true),
             'photo_url' => $teacher->photo 
                 ? asset("uploads/users/{$teacher->photo}") 
                 : asset("uploads/avatar-3.png"),
@@ -374,6 +389,7 @@ public function updateTeacher(Request $request, $id)
         'sex' => 'nullable|string',
         'address' => 'nullable|string|max:255',
         'level_id' => 'nullable|integer',
+        'role' => 'nullable|string|max:255',
         'password' => 'nullable|string|min:6',
         'photo' => 'nullable|image|mimes:jpg,jpeg,png|max:2048',
     ]);
@@ -386,6 +402,13 @@ public function updateTeacher(Request $request, $id)
     $updates = collect($validated)
         ->except(['password', 'photo', 'level_id'])
         ->toArray();
+
+    $isSubjectTeacher = in_array(strtolower((string) $request->role), ['subject_teacher', 'subject-teacher'], true)
+        || in_array(strtolower((string) $request->teacher_type), ['subject_teacher', 'subject'], true);
+
+    if ($request->filled('role')) {
+        $updates['role'] = $isSubjectTeacher ? 'subject_teacher' : 'class_teacher';
+    }
 
     if ($request->hasFile('photo')) {
         $filename = time().'_'.$request->file('photo')->getClientOriginalName();
@@ -413,6 +436,8 @@ public function updateTeacher(Request $request, $id)
                 'enroll' => '1',
             ]
         );
+    } elseif ($isSubjectTeacher && $request->has('level_id') && empty($request->level_id)) {
+        $teacher->teacherEnrollment()->delete();
     }
 
     $updatedTeacher = User::with(['teacherEnrollment.level'])

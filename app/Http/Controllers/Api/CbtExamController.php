@@ -12,6 +12,7 @@ use App\Models\LessonNote;
 use App\Models\TeacherSubject;
 use App\Services\Cbt\CbtQuestionImportService;
 use App\Services\Cbt\AiCbtQuestionGeneratorService;
+use App\Services\Cbt\CbtSessionRecoveryService;
 use App\Services\CbtAccessService;
 use App\Services\SubscriptionAiCreditService;
 use Illuminate\Http\JsonResponse;
@@ -29,7 +30,10 @@ use Maatwebsite\Excel\Excel as ExcelFormat;
 
 class CbtExamController extends Controller
 {
-    public function __construct(private readonly CbtAccessService $access)
+    public function __construct(
+        private readonly CbtAccessService $access,
+        private readonly CbtSessionRecoveryService $recovery,
+    )
     {
     }
 
@@ -547,6 +551,11 @@ class CbtExamController extends Controller
         $options = $data['options'] ?? [];
         unset($data['options']);
 
+        if (empty($data['sort_order'])) {
+            $maxSort = (int) $exam->questions()->max('sort_order');
+            $data['sort_order'] = $maxSort + 1;
+        }
+
         $question = DB::transaction(function () use ($exam, $data, $options) {
             $question = $exam->questions()->create($data);
             $this->syncOptions($question, $options);
@@ -708,10 +717,17 @@ class CbtExamController extends Controller
             'formats' => $data['formats'] ?? [],
         ], null, $creditCost);
 
+        // Auto-import questions directly into the exam so they are immediately available
+        $importedCount = $this->importAiDraft($exam, $result['draft']);
+        Cache::forget("cbt_exam_blocks_{$exam->id}");
+        Cache::forget("cbt_exam_blocks_v2_{$exam->id}");
+
         return response()->json([
-            'message' => 'AI questions generated. Review before importing.',
+            'message' => "{$importedCount} AI question(s) successfully generated and added to this examination.",
+            'imported_count' => $importedCount,
             'draft' => $result['draft'],
             'data' => $result['draft'],
+            'exam' => $exam->fresh(['sections.questionGroups.questions.options', 'sections.questions.options', 'questionGroups.questions.options', 'questions.options']),
             'ai_credits' => [
                 'charged' => $creditCost,
                 'remaining' => $summary['remaining_credits'],
@@ -819,6 +835,7 @@ class CbtExamController extends Controller
                     'A place only',
                     '',
                     '',
+                    '',
                     'A',
                     1,
                     '',
@@ -826,6 +843,106 @@ class CbtExamController extends Controller
                     '',
                     '',
                     'A noun names a person, place, animal, or thing.',
+                    'normal',
+                ],
+                [
+                    'Opposite in Meaning',
+                    'single_choice',
+                    'Tunde <u>purchased</u> various articles yesterday.',
+                    '',
+                    '',
+                    'sold',
+                    '',
+                    'destroyed',
+                    '',
+                    'bought',
+                    '',
+                    'rented',
+                    '',
+                    '',
+                    '',
+                    'A',
+                    1,
+                    '',
+                    '',
+                    '',
+                    'Choose the word that is opposite in meaning to the underlined word. Wrap underlined words with <u>...</u>.',
+                    '',
+                    'normal',
+                ],
+                [
+                    'Cloze Passage',
+                    'single_choice',
+                    'Choose the best word to fill gap (1).',
+                    '',
+                    '',
+                    'incoming',
+                    '',
+                    'oncoming',
+                    '',
+                    'off-coming',
+                    '',
+                    'out-coming',
+                    '',
+                    '',
+                    '',
+                    'B',
+                    1,
+                    'Probably the motorist saw the (1) lorry too (2) to be able to avoid disaster.',
+                    '',
+                    '',
+                    'From the options lettered A-D, choose the best word to fill each of the numbered gaps. Keep the exact same passage text on every gap row so they stay grouped together.',
+                    '',
+                    'normal',
+                ],
+                [
+                    'Cloze Passage',
+                    'single_choice',
+                    'Choose the best word to fill gap (2).',
+                    '',
+                    '',
+                    'much',
+                    '',
+                    'early',
+                    '',
+                    'soon',
+                    '',
+                    'late',
+                    '',
+                    '',
+                    '',
+                    'D',
+                    1,
+                    'Probably the motorist saw the (1) lorry too (2) to be able to avoid disaster.',
+                    '',
+                    '',
+                    'From the options lettered A-D, choose the best word to fill each of the numbered gaps.',
+                    '',
+                    'normal',
+                ],
+                [
+                    'Structure (5 Options)',
+                    'single_choice',
+                    'Neither John nor Mary felt happy ______ the incident.',
+                    '',
+                    '',
+                    'at',
+                    '',
+                    'for',
+                    '',
+                    'in',
+                    '',
+                    'by',
+                    '',
+                    'about',
+                    '',
+                    'E',
+                    1,
+                    '',
+                    '',
+                    '',
+                    'You can provide up to 6 options (option_a to option_f).',
+                    '',
                     'normal',
                 ],
                 [
@@ -841,6 +958,7 @@ class CbtExamController extends Controller
                     'Church',
                     '',
                     'Farm',
+                    '',
                     '',
                     '',
                     'B',
@@ -1154,45 +1272,266 @@ Fruits | 4 | 200',
         }
 
         $data = $request->validate([
-            'reason' => ['nullable', 'string', 'max:255'],
+            'reason' => ['nullable', 'string', 'min:3', 'max:500'],
         ]);
 
+        $updated = $this->applyAttemptRecovery($attempt, $request->user(), [
+            'mode' => 'reset_fresh',
+            'reason' => $data['reason'] ?? 'Fresh reset authorized by school administrator.',
+        ], $request);
+
+        return response()->json([
+            'message' => 'Attempt reset. Original attempt is preserved in audit logs and the student may start fresh.',
+            'attempt' => $updated->fresh(['student'])->loadCount(['answers', 'events']),
+        ]);
+    }
+
+    public function reopenAttempt(Request $request, CbtAttempt $attempt): JsonResponse
+    {
+        abort_unless((int) $attempt->school_id === (int) $request->user()->school_id, 403);
+        if ($attempt->exam) {
+            $this->ensureTeacherCanAccessExam($request->user(), $attempt->exam);
+        }
+
+        $data = $request->validate([
+            'mode' => ['nullable', Rule::in(['reopen_continue', 'reset_fresh'])],
+            'time_mode' => ['nullable', Rule::in(['remaining', 'add_minutes', 'custom_minutes', 'full_duration'])],
+            'extra_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'custom_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'reason' => ['nullable', 'string', 'min:3', 'max:500'],
+        ]);
+
+        $mode = $data['mode'] ?? 'reopen_continue';
+        $updated = $this->applyAttemptRecovery($attempt, $request->user(), $data, $request);
+
+        return response()->json([
+            'message' => $mode === 'reset_fresh'
+                ? 'Attempt reset cleanly. Student can start fresh with 0 answers.'
+                : 'Exam reopened for candidate with existing answers preserved.',
+            'attempt' => $updated->fresh(['student'])->loadCount(['answers', 'events']),
+        ]);
+    }
+
+    public function bulkReopenAttempts(Request $request, CbtExam $exam): JsonResponse
+    {
+        $this->ensureSameSchool($request, $exam);
+        $this->ensureTeacherCanAccessExam($request->user(), $exam);
+
+        $data = $request->validate([
+            'attempt_ids' => ['nullable', 'array'],
+            'attempt_ids.*' => ['integer'],
+            'mode' => ['nullable', Rule::in(['reopen_continue', 'reset_fresh'])],
+            'time_mode' => ['nullable', Rule::in(['remaining', 'add_minutes', 'custom_minutes', 'full_duration'])],
+            'extra_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'custom_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'reason' => ['nullable', 'string', 'min:3', 'max:500'],
+        ]);
+
+        $query = $exam->attempts()
+            ->whereIn('status', ['submitted', 'auto_submitted', 'completed', 'graded']);
+
+        if (! empty($data['attempt_ids'])) {
+            $query->whereIn('id', array_map('intval', $data['attempt_ids']));
+        }
+
+        $targets = $query->get();
+        abort_if($targets->isEmpty(), 422, 'No submitted attempts found to reopen for this exam.');
+
+        $mode = $data['mode'] ?? 'reopen_continue';
+        DB::transaction(function () use ($targets, $request, $data) {
+            foreach ($targets as $att) {
+                $this->applyAttemptRecovery($att, $request->user(), $data, $request);
+            }
+        });
+
+        return response()->json([
+            'message' => $mode === 'reset_fresh'
+                ? ('Fresh reset completed for ' . $targets->count() . ' candidate(s).')
+                : ('Reopened exam (with saved answers preserved) for ' . $targets->count() . ' candidate(s).'),
+            'reopened_count' => $targets->count(),
+        ]);
+    }
+
+    public function authorizeDeviceTransfer(Request $request, CbtAttempt $attempt): JsonResponse
+    {
+        abort_unless((int) $attempt->school_id === (int) $request->user()->school_id, 403);
+        if ($attempt->exam) {
+            $this->ensureTeacherCanAccessExam($request->user(), $attempt->exam);
+        }
+        abort_unless($attempt->status === 'in_progress', 422, 'Device transfer can only be authorized for in-progress examination sessions.');
+
+        $actorName = $request->user()->name ?? ('User #' . $request->user()->id);
+        $this->releaseAttemptLockAndSession($attempt, 'device_transfer_authorized', $actorName, $request);
+
+        return response()->json([
+            'message' => 'Device lock released. The student can now log in on another computer immediately.',
+        ]);
+    }
+
+    public function releaseExamSessions(Request $request, CbtExam $exam): JsonResponse
+    {
+        $this->ensureSameSchool($request, $exam);
+        $this->ensureTeacherCanAccessExam($request->user(), $exam);
+
+        $actorName = $request->user()->name ?? ('User #' . $request->user()->id);
+        $inProgress = $exam->attempts()->where('status', 'in_progress')->get();
+        $count = 0;
+
+        foreach ($inProgress as $att) {
+            $this->releaseAttemptLockAndSession($att, 'bulk_exam_device_release', $actorName, $request);
+            $count++;
+        }
+
+        return response()->json([
+            'message' => "Released active device locks for {$count} in-progress candidate(s).",
+            'released_count' => $count,
+        ]);
+    }
+
+    private function applyAttemptRecovery(CbtAttempt $attempt, $actor, array $options, ?Request $request = null): CbtAttempt
+    {
+        $mode = $options['mode'] ?? 'reopen_continue';
+        $timeMode = $options['time_mode'] ?? 'remaining';
+        $reason = trim((string) ($options['reason'] ?? 'Outage / technical interruption recovery.'));
+        $actorName = $actor->name ?? ('User #' . $actor->id);
+
+        $attempt->loadMissing('exam');
         $answeredCount = $attempt->answers()
             ->get(['selected_option_ids', 'answer_text'])
             ->filter(fn ($answer) => count($answer->selected_option_ids ?? []) > 0 || trim((string) $answer->answer_text) !== '')
             ->count();
-        abort_if($answeredCount > 0, 422, 'This attempt already has saved answers. Only attempts with no answered question can be reset.');
 
-        $metadata = $attempt->metadata ?: [];
-        $metadata['reset'] = [
-            'reset_by' => $request->user()->id,
-            'reset_at' => now()->toDateTimeString(),
-            'reason' => $data['reason'] ?? 'No question was answered before the student left the exam.',
+        $metadata = is_array($attempt->metadata) ? $attempt->metadata : [];
+
+        if ($mode === 'reset_fresh') {
+            $metadata['reset'] = [
+                'reset_by' => $actor->id,
+                'reset_at' => now()->toDateTimeString(),
+                'reason' => $reason,
+            ];
+            $metadata['technical_recovery'] = [
+                'authorized_at' => now()->toIso8601String(),
+                'authorized_by' => $actorName,
+                'mode' => 'reset_fresh',
+                'reason' => $reason,
+                'original_score' => $attempt->score,
+                'original_status' => $attempt->status,
+                'original_submitted_at' => optional($attempt->submitted_at)->toIso8601String(),
+                'answered_count' => $answeredCount,
+            ];
+            $metadata['fresh_retake_window_until'] = now()->addHours(12)->toIso8601String();
+            unset($metadata['session_lock_token'], $metadata['owner_session_token'], $metadata['last_device_activity_at']);
+
+            $attempt->events()->create([
+                'exam_id' => $attempt->exam_id,
+                'student_id' => $attempt->student_id,
+                'school_id' => $attempt->school_id,
+                'event_type' => 'attempt_reset',
+                'severity' => 'medium',
+                'page_url' => null,
+                'ip_address' => $request?->ip(),
+                'user_agent' => $request?->userAgent(),
+                'metadata' => $metadata['technical_recovery'],
+                'occurred_at' => now(),
+            ]);
+
+            $attempt->update([
+                'status' => 'cancelled',
+                'submitted_at' => $attempt->submitted_at ?? now(),
+                'metadata' => $metadata,
+            ]);
+
+            $this->recovery->releaseStudentSessions((int) $attempt->student_id, (int) $attempt->school_id, 'attempt_reset_fresh', $actorName);
+
+            return $attempt;
+        }
+
+        abort_unless(
+            in_array($attempt->status, ['submitted', 'auto_submitted', 'completed', 'graded', 'in_progress'], true),
+            422,
+            'Only submitted or in-progress attempts can be reopened.'
+        );
+
+        $durationMinutes = (int) ($attempt->exam?->duration_minutes ?? 60);
+        $grantedSeconds = $this->recovery->calculateReopenDurationSeconds(
+            $durationMinutes,
+            $attempt->started_at,
+            $attempt->submitted_at,
+            $attempt->expires_at,
+            $timeMode,
+            isset($options['extra_minutes']) ? (int) $options['extra_minutes'] : null,
+            isset($options['custom_minutes']) ? (int) $options['custom_minutes'] : null,
+            $metadata
+        );
+
+        $newExpiresAt = now()->addSeconds($grantedSeconds);
+        $history = is_array($metadata['reopened_history'] ?? null) ? $metadata['reopened_history'] : [];
+        $history[] = [
+            'reopened_at' => now()->toIso8601String(),
+            'reopened_by' => $actorName,
+            'time_mode' => $timeMode,
+            'granted_seconds' => $grantedSeconds,
+            'previous_status' => $attempt->status,
+            'previous_score' => $attempt->score,
+            'answered_count' => $answeredCount,
+            'reason' => $reason,
         ];
+        $metadata['reopened_history'] = $history;
+        $metadata['reopened_until'] = $newExpiresAt->toIso8601String();
+        $metadata['device_transfer_authorized'] = true;
+        unset($metadata['session_lock_token'], $metadata['owner_session_token'], $metadata['last_device_activity_at']);
 
         $attempt->events()->create([
             'exam_id' => $attempt->exam_id,
             'student_id' => $attempt->student_id,
             'school_id' => $attempt->school_id,
-            'event_type' => 'attempt_reset',
+            'event_type' => 'attempt_reopened_by_admin',
             'severity' => 'medium',
             'page_url' => null,
-            'ip_address' => $request->ip(),
-            'user_agent' => $request->userAgent(),
-            'metadata' => $metadata['reset'],
+            'ip_address' => $request?->ip(),
+            'user_agent' => $request?->userAgent(),
+            'metadata' => end($history),
             'occurred_at' => now(),
         ]);
 
         $attempt->update([
-            'status' => 'cancelled',
-            'submitted_at' => now(),
+            'status' => 'in_progress',
+            'submitted_at' => null,
+            'expires_at' => $newExpiresAt,
             'metadata' => $metadata,
         ]);
 
-        return response()->json([
-            'message' => 'Attempt reset. The student can start this exam again.',
-            'attempt' => $attempt->fresh(['student'])->loadCount(['answers', 'events']),
+        $this->recovery->releaseStudentSessions((int) $attempt->student_id, (int) $attempt->school_id, 'attempt_reopened', $actorName);
+
+        return $attempt;
+    }
+
+    private function releaseAttemptLockAndSession(CbtAttempt $attempt, string $reason, string $actorName, ?Request $request = null): void
+    {
+        $metadata = is_array($attempt->metadata) ? $attempt->metadata : [];
+        $metadata['device_transfer_authorized'] = true;
+        $metadata['device_transfer_authorized_at'] = now()->toIso8601String();
+        unset($metadata['last_device_activity_at'], $metadata['owner_session_token']);
+
+        $attempt->events()->create([
+            'exam_id' => $attempt->exam_id,
+            'student_id' => $attempt->student_id,
+            'school_id' => $attempt->school_id,
+            'event_type' => 'device_transfer_authorized_by_admin',
+            'severity' => 'medium',
+            'page_url' => null,
+            'ip_address' => $request?->ip(),
+            'user_agent' => $request?->userAgent(),
+            'metadata' => [
+                'authorized_by' => $actorName,
+                'authorized_at' => now()->toIso8601String(),
+                'reason' => $reason,
+            ],
+            'occurred_at' => now(),
         ]);
+
+        $attempt->update(['metadata' => $metadata]);
+        $this->recovery->releaseStudentSessions((int) $attempt->student_id, (int) $attempt->school_id, $reason, $actorName);
     }
 
     public function exportScores(Request $request, CbtExam $exam)
@@ -1396,6 +1735,10 @@ Fruits | 4 | 200',
         $type = $questionData['question_type'] ?? 'single_choice';
         $type = in_array($type, ['single_choice', 'multiple_choice', 'true_false', 'fill_blank', 'theory'], true) ? $type : 'single_choice';
         $answers = is_array($questionData['correct_answer'] ?? null) ? array_values($questionData['correct_answer']) : [];
+        $rawMarks = $questionData['marks'] ?? null;
+        $marks = $type === 'theory'
+            ? (is_numeric($rawMarks) ? max(0, (float) $rawMarks) : 0.0)
+            : max(0.5, is_numeric($rawMarks) ? (float) $rawMarks : 1.0);
 
         $question = $exam->questions()->create([
             'section_id' => $sectionId,
@@ -1404,7 +1747,7 @@ Fruits | 4 | 200',
             'question_text' => $this->sanitizeCbtHtml((string) $questionData['question_text']),
             'instructions' => ! empty($questionData['instructions']) ? $this->sanitizeCbtHtml((string) $questionData['instructions']) : null,
             'explanation' => ! empty($questionData['explanation']) ? $this->sanitizeCbtHtml((string) $questionData['explanation']) : null,
-            'marks' => max(0.5, (float) ($questionData['marks'] ?? 1)),
+            'marks' => $marks,
             'sort_order' => $sortOrder,
             'difficulty' => $questionData['difficulty'] ?? 'normal',
             'correct_answer' => $answers,
@@ -1457,6 +1800,18 @@ Fruits | 4 | 200',
     }
     private function validateQuestion(Request $request): array
     {
+        if ($request->has('sub_questions')) {
+            $rawSub = $request->input('sub_questions');
+            if (is_string($rawSub)) {
+                $rawSub = json_decode($rawSub, true);
+            }
+            if (is_array($rawSub)) {
+                $request->merge(['sub_questions' => $rawSub]);
+            }
+        }
+
+        $isTheory = $request->input('question_type') === 'theory';
+
         $data = $request->validate([
             'section_id' => ['nullable', 'exists:cbt_exam_sections,id'],
             'question_group_id' => ['nullable', 'exists:cbt_question_groups,id'],
@@ -1464,7 +1819,7 @@ Fruits | 4 | 200',
             'question_text' => ['required', 'string'],
             'instructions' => ['nullable', 'string'],
             'explanation' => ['nullable', 'string'],
-            'marks' => ['required', 'numeric', 'min:0'],
+            'marks' => [$isTheory ? 'nullable' : 'required', 'numeric', 'min:0'],
             'sort_order' => ['nullable', 'integer', 'min:1'],
             'difficulty' => ['nullable', 'string', 'max:50'],
             'correct_answer' => ['nullable', 'array'],
@@ -1472,12 +1827,21 @@ Fruits | 4 | 200',
             'diagram' => ['nullable', 'file', 'image', 'mimes:jpg,jpeg,png,webp,gif', 'max:5120'],
             'diagram_base64' => ['nullable', 'string'],
             'metadata' => ['nullable', 'array'],
+            'sub_questions' => ['nullable', 'array'],
+            'sub_questions.*.label' => ['nullable', 'string', 'max:20'],
+            'sub_questions.*.question_text' => ['required_with:sub_questions', 'string'],
+            'sub_questions.*.marks' => [$isTheory ? 'nullable' : 'required_with:sub_questions', 'numeric', $isTheory ? 'min:0' : 'min:0.01'],
+            'sub_questions.*.sort_order' => ['nullable', 'integer', 'min:1'],
             'options' => ['nullable', 'array'],
             'options.*.label' => ['nullable', 'string', 'max:10'],
             'options.*.option_text' => ['required_with:options', 'string'],
             'options.*.is_correct' => ['nullable', 'boolean'],
             'options.*.sort_order' => ['nullable', 'integer', 'min:1'],
         ]);
+
+        if (! isset($data['marks']) || $data['marks'] === null || $data['marks'] === '') {
+            $data['marks'] = 0;
+        }
 
         foreach (['question_text', 'instructions', 'explanation'] as $field) {
             if (array_key_exists($field, $data) && is_string($data[$field])) {
@@ -1520,6 +1884,45 @@ Fruits | 4 | 200',
             $data['diagram_url'] = $diagramUrl;
         } else {
             $data['diagram_url'] = null;
+        }
+        $subQuestions = [];
+        if (! empty($data['sub_questions']) && is_array($data['sub_questions'])) {
+            $sortIdx = 1;
+            $sumMarks = 0.0;
+            foreach ($data['sub_questions'] as $sq) {
+                if (! is_array($sq) || trim((string) ($sq['question_text'] ?? '')) === '') {
+                    continue;
+                }
+                $cleanText = $this->sanitizeCbtHtml((string) $sq['question_text']);
+                $rawSqMarks = $sq['marks'] ?? null;
+                $sqMarks = ($rawSqMarks !== null && $rawSqMarks !== '' && is_numeric($rawSqMarks))
+                    ? max(0, (float) $rawSqMarks)
+                    : ($isTheory ? null : 1.0);
+                if ($sqMarks !== null) {
+                    $sumMarks += $sqMarks;
+                }
+                $label = trim((string) ($sq['label'] ?? chr(96 + $sortIdx)));
+                $subQuestions[] = [
+                    'id' => $sq['id'] ?? ('sub_' . $sortIdx),
+                    'label' => $label ?: chr(96 + $sortIdx),
+                    'question_text' => $cleanText,
+                    'marks' => $sqMarks,
+                    'sort_order' => (int) ($sq['sort_order'] ?? $sortIdx),
+                ];
+                $sortIdx++;
+            }
+            if (! empty($subQuestions)) {
+                // Auto-calculate main question marks when sub-questions specify marks; allow 0 when optional/unmarked
+                $data['marks'] = $sumMarks > 0 ? round($sumMarks, 2) : (float) ($data['marks'] ?? 0);
+                $metadata['sub_questions'] = $subQuestions;
+                $data['sub_questions'] = $subQuestions;
+            } else {
+                $data['sub_questions'] = [];
+                unset($metadata['sub_questions']);
+            }
+        } else {
+            $data['sub_questions'] = [];
+            unset($metadata['sub_questions']);
         }
         $data['metadata'] = $metadata;
         unset($data['diagram'], $data['diagram_base64']);
@@ -1616,7 +2019,8 @@ Fruits | 4 | 200',
             return;
         }
 
-        $examDate = $schedule['exam_date'];
+        $rawDate = trim((string) $schedule['exam_date']);
+        $examDate = substr($rawDate, 0, 10);
         $startTime = ! empty($schedule['starts_at']) ? substr($schedule['starts_at'], 0, 5) : '08:00';
         $endTime = ! empty($schedule['ends_at']) ? substr($schedule['ends_at'], 0, 5) : null;
         if (! $endTime && ! empty($startTime)) {
@@ -1624,19 +2028,23 @@ Fruits | 4 | 200',
             $endTime = Carbon::parse($startTime)->addMinutes($duration)->format('H:i');
         }
 
+        $normalizedStart = preg_match('/^\d{2}:\d{2}$/', $startTime) ? "{$startTime}:00" : $startTime;
+        $normalizedEnd = $endTime ? (preg_match('/^\d{2}:\d{2}$/', $endTime) ? "{$endTime}:00" : $endTime) : $normalizedStart;
+
         $exam->schedules()->delete();
         $exam->schedules()->create([
             'school_id' => $exam->school_id,
             'exam_date' => $examDate,
-            'starts_at' => $startTime,
-            'ends_at' => $endTime ?: $startTime,
+            'starts_at' => $normalizedStart,
+            'ends_at' => $normalizedEnd,
             'venue' => $schedule['venue'] ?? null,
         ]);
 
         try {
-            $startsAt = Carbon::parse("{$examDate} {$startTime}");
-            $endsAt = $endTime ? Carbon::parse("{$examDate} {$endTime}") : $startsAt->copy()->addMinutes((int) ($exam->duration_minutes ?: 60));
-            $exam->update(['starts_at' => $startsAt, 'ends_at' => $endsAt]);
+            $tz = 'Africa/Lagos';
+            $localStart = Carbon::parse("{$examDate} {$startTime}", $tz);
+            $localEnd = $endTime ? Carbon::parse("{$examDate} {$endTime}", $tz) : $localStart->copy()->addMinutes((int) ($exam->duration_minutes ?: 60));
+            $exam->update(['starts_at' => $localStart->utc(), 'ends_at' => $localEnd->utc()]);
         } catch (\Throwable $e) {
             // ignore parse edge cases
         }
@@ -1651,7 +2059,7 @@ Fruits | 4 | 200',
         $paragraphs = [
             'CBT QUESTION IMPORT TEMPLATE',
             'Use this exact structure when preparing CBT questions.',
-            'You may insert a Word table or image/diagram directly under a question, option, or passage. It will be imported with the question.',
+            'Tips: Underline target words in Word (Ctrl+U) — they are preserved on import. You can also insert tables or images directly under any question, option, or passage, and use options A. through F. (5 or 6 options supported).',
             '',
             'SECTION: Objective Questions',
             'TYPE: single_choice',
@@ -1664,11 +2072,52 @@ Fruits | 4 | 200',
             'D. A place only',
             'ANSWER: A',
             '',
+            'SECTION: Opposite in Meaning (Underlined Words)',
+            'INSTRUCTION: Choose the word that is opposite in meaning to the underlined word.',
+            [
+                ['text' => '2. Tunde '],
+                ['text' => 'purchased', 'underline' => true],
+                ['text' => ' various articles yesterday.'],
+            ],
+            'A. sold',
+            'B. destroyed',
+            'C. bought',
+            'D. rented',
+            'ANSWER: A',
+            '',
+            'SECTION: Cloze Passage',
+            'INSTRUCTION: From the options lettered A-D, choose the best word to fill each numbered gap.',
+            'PASSAGE: Probably the motorist saw the (1) lorry too (2) to be able to avoid disaster.',
+            'END PASSAGE',
+            '',
+            '3. Choose the best word to fill gap (1).',
+            'A. incoming',
+            'B. oncoming',
+            'C. off-coming',
+            'D. out-coming',
+            'ANSWER: B',
+            '',
+            '4. Choose the best word to fill gap (2).',
+            'A. much',
+            'B. early',
+            'C. soon',
+            'D. late',
+            'ANSWER: D',
+            '',
+            'SECTION: Structure (5 Options)',
+            '5. Neither John nor Mary felt happy ______ the incident.',
+            'A. at',
+            'B. for',
+            'C. in',
+            'D. by',
+            'E. about',
+            'ANSWER: E',
+            '',
             'SECTION: Comprehension',
             'PASSAGE: Ada went to the market early in the morning to buy books and fresh fruits for her mother.',
             'END PASSAGE',
             '',
-            '2. Where did Ada go?',
+            '6. Where did Ada go?',
             'A. School',
             'B. Market',
             'C. Church',
@@ -1678,13 +2127,13 @@ Fruits | 4 | 200',
             'SECTION: True or False',
             'TYPE: true_false',
             '',
-            '3. A verb is an action word.',
+            '7. A verb is an action word.',
             'ANSWER: True',
             '',
             'SECTION: Multiple Choice',
             'TYPE: multiple_choice',
             '',
-            '4. Which of these are vowels?',
+            '8. Which of these are vowels?',
             'A. A',
             'B. B',
             'C. E',
@@ -1706,10 +2155,16 @@ Fruits | 4 | 200',
 
     private function docxDocumentXml(array $paragraphs): string
     {
-        $body = collect($paragraphs)->map(function (string $text) {
-            $escaped = htmlspecialchars($text, ENT_XML1 | ENT_COMPAT, 'UTF-8');
+        $body = collect($paragraphs)->map(function (string|array $entry) {
+            $runs = is_array($entry) ? $entry : [['text' => $entry]];
+            $runsXml = collect($runs)->map(function (array $segment) {
+                $escaped = htmlspecialchars((string) ($segment['text'] ?? ''), ENT_XML1 | ENT_COMPAT, 'UTF-8');
+                $rPr = ! empty($segment['underline']) ? '<w:rPr><w:u w:val="single"/></w:rPr>' : '';
 
-            return '<w:p><w:r><w:t xml:space="preserve">' . $escaped . '</w:t></w:r></w:p>';
+                return '<w:r>' . $rPr . '<w:t xml:space="preserve">' . $escaped . '</w:t></w:r>';
+            })->implode('');
+
+            return '<w:p>' . $runsXml . '</w:p>';
         })->implode('');
 
         return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'

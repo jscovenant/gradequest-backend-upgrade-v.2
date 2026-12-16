@@ -24,9 +24,28 @@ class AiCreditPurchaseController extends Controller
     public function quote(Request $request): JsonResponse
     {
         $user = $request->user();
-        $role = strtolower((string) ($user?->role ?? ''));
-        $isAdmin = in_array($role, ['admin', 'owner', 'proprietor', 'super-admin', 'principal', 'headteacher', 'head_teacher'], true);
-        $canPurchase = in_array($role, ['admin', 'owner', 'proprietor', 'super-admin', 'principal', 'headteacher', 'head_teacher', 'teacher', 'class_teacher', 'subject_teacher', 'staff', 'bursar', 'accountant'], true);
+        $rawRole = strtolower(str_replace([' ', '-'], '_', trim((string) ($user?->role ?? ''))));
+        $normRole = \App\Models\User::normalizeRole($user?->role);
+
+        $adminRoles = [
+            'admin', 'owner', 'proprietor', 'school_owner', 'school_admin',
+            'principal', 'headteacher', 'head_teacher', 'headmaster', 'headmistress',
+            'super_admin', 'superadmin', 'platform_staff'
+        ];
+
+        $purchaseRoles = [
+            'admin', 'owner', 'proprietor', 'school_owner', 'school_admin',
+            'principal', 'headteacher', 'head_teacher', 'headmaster', 'headmistress',
+            'teacher', 'class_teacher', 'subject_teacher', 'staff',
+            'bursar', 'accountant',
+            'super_admin', 'superadmin', 'platform_staff'
+        ];
+
+        $isAdmin = in_array($rawRole, $adminRoles, true)
+            || in_array($normRole, ['proprietor', 'principal', 'super_admin'], true);
+        $canPurchase = in_array($rawRole, $purchaseRoles, true)
+            || in_array($normRole, ['proprietor', 'principal', 'bursar', 'teacher', 'class_teacher', 'subject_teacher', 'super_admin'], true);
+
         $quantity = max(1, (int) $request->query('quantity', 1));
         $unitPrice = $this->unitPrice();
         $walletBalance = $isAdmin ? (float) (Wallet::where('user_id', $user->id)->value('balance') ?? 0) : null;
@@ -46,11 +65,22 @@ class AiCreditPurchaseController extends Controller
     public function buyWithWallet(Request $request): JsonResponse
     {
         $user = $request->user();
-        $role = strtolower((string) ($user?->role ?? ''));
+        $rawRole = strtolower(str_replace([' ', '-'], '_', trim((string) ($user?->role ?? ''))));
+        $normRole = \App\Models\User::normalizeRole($user?->role);
+
+        $adminRoles = [
+            'admin', 'owner', 'proprietor', 'school_owner', 'school_admin',
+            'principal', 'headteacher', 'head_teacher', 'headmaster', 'headmistress',
+            'super_admin', 'superadmin', 'platform_staff'
+        ];
+
+        $isAdmin = in_array($rawRole, $adminRoles, true)
+            || in_array($normRole, ['proprietor', 'principal', 'super_admin'], true);
+
         abort_unless(
-            in_array($role, ['admin', 'owner', 'proprietor', 'super-admin', 'principal', 'headteacher', 'head_teacher'], true),
+            $isAdmin,
             403,
-            'Only school administrators can purchase AI credits using the school wallet. Teachers and staff should purchase credits via online payment (Paystack).'
+            'Only school proprietors and administrators can purchase AI credits using the school wallet.'
         );
 
         $data = $request->validate(['quantity' => 'required|integer|min:1|max:1000000']);
@@ -198,18 +228,15 @@ class AiCreditPurchaseController extends Controller
                 'metadata' => $data,
             ]);
 
-            // If buyer is teacher or non-admin staff, allocate directly to their personal quota
+            // If buyer is teacher or non-admin staff, credit directly to their personal quota
             $buyer = \App\Models\User::find($locked->user_id);
             if ($buyer && ! in_array(strtolower((string) ($buyer->role ?? '')), ['admin', 'owner', 'proprietor', 'super-admin', 'principal', 'headteacher', 'head_teacher'], true)) {
-                $allocation = SchoolStaffAiCreditAllocation::query()
-                    ->firstOrNew([
-                        'school_id' => $locked->school_id,
-                        'user_id' => $locked->user_id,
-                    ]);
-                $allocation->allocated_credits = (int) ($allocation->allocated_credits ?? 0) + (int) $locked->quantity;
-                $allocation->allocated_by = $locked->user_id;
-                $allocation->notes = "Self-purchased {$locked->quantity} credits (online)";
-                $allocation->save();
+                $this->credits->addPersonalPurchasedCredits(
+                    (int) $locked->school_id,
+                    (int) $locked->user_id,
+                    (int) $locked->quantity,
+                    'ai-personal-purchase:' . $locked->reference
+                );
             }
         });
     }
@@ -238,6 +265,20 @@ class AiCreditPurchaseController extends Controller
     private function assertCanPurchaseCredits(Request $request): void
     {
         $role = strtolower((string) ($request->user()?->role ?? ''));
-        abort_unless(in_array($role, ['admin', 'owner', 'proprietor', 'super-admin', 'principal', 'headteacher', 'head_teacher', 'teacher', 'class_teacher', 'subject_teacher', 'staff', 'bursar', 'accountant'], true), 403, 'Unauthorized to purchase AI credits.');
+        $normRole = \App\Models\User::normalizeRole($role);
+
+        // School Operators cannot purchase AI credits
+        abort_if(
+            in_array($normRole, ['operator', 'school_operator'], true) || in_array($role, ['operator', 'school_operator'], true),
+            403,
+            'School Operators are not authorized to purchase AI credits. Please contact the Proprietor.'
+        );
+
+        abort_unless(
+            in_array($role, ['admin', 'owner', 'proprietor', 'super-admin', 'principal', 'headteacher', 'head_teacher', 'teacher', 'class_teacher', 'subject_teacher', 'staff', 'bursar', 'accountant'], true)
+            || in_array($normRole, ['proprietor', 'principal', 'bursar', 'teacher', 'class_teacher', 'subject_teacher', 'super_admin'], true),
+            403,
+            'Unauthorized to purchase AI credits.'
+        );
     }
 }

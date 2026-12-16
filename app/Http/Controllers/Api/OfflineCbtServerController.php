@@ -6,13 +6,16 @@ use App\Http\Controllers\Controller;
 use App\Models\CbtStudentSession;
 use App\Models\OfflineCbtAttempt;
 use App\Models\OfflineCbtBundle;
+use App\Services\Cbt\CbtSessionRecoveryService;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class OfflineCbtServerController extends Controller
@@ -156,6 +159,9 @@ class OfflineCbtServerController extends Controller
 
         abort_unless($student, 404, 'Admission number was not found on this local CBT server.');
 
+        $studentStatus = strtolower(trim((string) ($student['student_status'] ?? 'active')));
+        abort_unless($studentStatus === '' || $studentStatus === 'active', 403, 'This student account is no longer active (' . $studentStatus . ') and cannot take exams.');
+
         // 1. Check if offline package has expired (Platform Fee / Licensing Issue)
         if ($this->bundleIsExpiredPayload($bundle->payload) || $bundle->is_expired) {
             return response()->json([
@@ -190,87 +196,10 @@ class OfflineCbtServerController extends Controller
             ]);
         }
 
-        // 3. Prevent multiple devices from logging into the same student account simultaneously
-        $studentId = (int) $student['id'];
-        $clientSessionToken = trim((string) ($request->header('X-Student-Session-Token') ?: $request->input('session_token') ?: ''));
-        $deviceFingerprint = (string) ($request->input('device_fingerprint') ?: md5($request->ip() . '|' . ($request->userAgent() ?: 'device')));
-        $deviceName = (string) ($request->input('device_name') ?: ($request->userAgent() ? substr($request->userAgent(), 0, 100) : 'Computer'));
-        $activeSessionToken = null;
-
-        if (Schema::hasTable('cbt_student_sessions')) {
-            $lockKey = "cbt_student_session_lock_{$studentId}";
-            try {
-                DB::statement("SELECT GET_LOCK(?, 10)", [$lockKey]);
-
-                $existing = CbtStudentSession::where('student_id', $studentId)
-                    ->where('is_active', true)
-                    ->latest('id')
-                    ->first();
-
-                if ($existing) {
-                    $staleThreshold = now()->subMinutes(15);
-                    if ($existing->last_activity_at < $staleThreshold) {
-                        // Stale session from a crashed or powered-down computer: automatically retire
-                        $existing->update([
-                            'is_active' => false,
-                            'released_at' => now(),
-                            'release_reason' => 'inactivity_timeout',
-                        ]);
-                        $existing = null;
-                    } elseif ($clientSessionToken !== '' && hash_equals($existing->session_token, $clientSessionToken)) {
-                        // Same active session refreshing or re-looking up: update heartbeat
-                        $existing->update([
-                            'last_activity_at' => now(),
-                            'ip_address' => $request->ip(),
-                        ]);
-                        $activeSessionToken = $existing->session_token;
-                    } else {
-                        // Another computer attempting simultaneous login! STRICT REJECTION REQUIRED!
-                        abort(response()->json([
-                            'status' => 'error',
-                            'error_code' => 'simultaneous_login_blocked',
-                            'message' => 'This student account is already logged in on another computer. Simultaneous login is not permitted. Please log out from the existing device before attempting to log in again.',
-                            'rejection' => [
-                                'reason' => 'simultaneous_login',
-                                'title' => 'Simultaneous Login Not Permitted',
-                                'message' => 'This student account is already logged in on another computer. Simultaneous login is not permitted. Please log out from the existing device before attempting to log in again.',
-                            ],
-                            'active_session' => [
-                                'device_name' => $existing->device_name,
-                                'ip_address' => $existing->ip_address,
-                                'last_activity_at' => optional($existing->last_activity_at)->toIso8601String(),
-                            ],
-                        ], 403));
-                    }
-                }
-
-                if (!$existing) {
-                    $newToken = 'gq_sess_' . Str::random(40);
-                    CbtStudentSession::create([
-                        'school_id' => $bundle->school_id,
-                        'student_id' => $studentId,
-                        'student_reg_no' => (string) ($student['reg_no'] ?? ''),
-                        'session_token' => $newToken,
-                        'delivery_mode' => 'offline',
-                        'device_fingerprint' => $deviceFingerprint,
-                        'device_name' => $deviceName,
-                        'ip_address' => $request->ip(),
-                        'user_agent' => $request->userAgent(),
-                        'is_active' => true,
-                        'login_at' => now(),
-                        'last_activity_at' => now(),
-                    ]);
-                    $activeSessionToken = $newToken;
-                }
-            } finally {
-                DB::statement("SELECT RELEASE_LOCK(?)", [$lockKey]);
-            }
-        }
-
+        // 2b. Check school fee gatekeeper BEFORE reserving a single-device session lock
         $allBundleExams = collect($bundle->payload['exams'] ?? []);
         $studentClassId = (int) ($student['class_id'] ?? 0);
 
-        // Determine active academic session and active term from bundle or local database
         $activeSessionId = (int) ($bundle->payload['active_academic_session_id']
             ?? ($bundle->payload['school']['academic_session_id']
             ?? ($bundle->payload['academic_session']['id'] ?? 0)));
@@ -300,30 +229,31 @@ class OfflineCbtServerController extends Controller
             $activeSessionId = (int) ((clone $q)->where('is_current', 1)->value('id') ?: (clone $q)->orderByDesc('id')->value('id') ?: 0);
         }
 
-        // Strict security & class isolation: Students can ONLY see exams belonging to their current class, active session, and active term!
         $matchingClassExams = $allBundleExams
             ->filter(function ($exam) use ($student, $studentClassId, $activeSessionId, $activeTermId) {
-                // Class matching
+                if (isset($exam['status']) && strtolower((string) $exam['status']) !== 'published') {
+                    return false;
+                }
+
                 $examClassId = (int) ($exam['class_id'] ?? ($exam['class']['id'] ?? 0));
                 if ($studentClassId <= 0 || $examClassId <= 0 || $examClassId !== $studentClassId) {
                     return false;
                 }
 
-                // Arm / Section matching (if configured on exam)
                 $examSectionId = (int) ($exam['section_id'] ?? ($exam['section']['id'] ?? 0));
+                $examClassSectionId = (int) ($exam['class']['section_id'] ?? 0);
                 $studentSectionId = (int) ($student['section_id'] ?? 0);
-                if ($examSectionId > 0 && $studentSectionId > 0 && $examSectionId !== $studentSectionId) {
+                $isClassLevelSection = $examClassSectionId > 0 && $examClassSectionId === $examSectionId;
+                if ($examSectionId > 0 && $studentSectionId > 0 && $examSectionId !== $studentSectionId && ! $isClassLevelSection) {
                     return false;
                 }
 
-                // Department matching (if configured on exam)
                 $examDeptId = (int) ($exam['department_id'] ?? ($exam['department']['id'] ?? 0));
                 $studentDeptId = (int) ($student['department_id'] ?? 0);
-                if ($examDeptId > 0 && $studentDeptId > 0 && $examDeptId !== $studentDeptId) {
+                if ($examDeptId > 0 && $examDeptId !== $studentDeptId) {
                     return false;
                 }
 
-                // Term matching: ONLY show examinations for current active term!
                 if ($activeTermId > 0) {
                     $examTermId = (int) ($exam['term_id'] ?? ($exam['term']['id'] ?? 0));
                     if ($examTermId > 0 && $examTermId !== $activeTermId) {
@@ -331,7 +261,6 @@ class OfflineCbtServerController extends Controller
                     }
                 }
 
-                // Academic Session matching: ONLY show examinations for current active session!
                 if ($activeSessionId > 0) {
                     $examSessionId = (int) ($exam['academic_session_id'] ?? ($exam['academic_session']['id'] ?? 0));
                     if ($examSessionId > 0 && $examSessionId !== $activeSessionId) {
@@ -342,8 +271,74 @@ class OfflineCbtServerController extends Controller
                 return true;
             });
 
-        $eligibleExams = $matchingClassExams
-            ->filter(fn ($exam) => in_array((int) ($student['id'] ?? 0), array_map('intval', $exam['eligible_student_ids'] ?? []), true))
+        $eligibleRawExams = $matchingClassExams
+            ->filter(fn ($exam) => in_array((int) ($student['id'] ?? 0), array_map('intval', $exam['eligible_student_ids'] ?? []), true));
+
+        $bundleGatekeeperActive = (bool) ($bundle->payload['fee_policy_snapshot']['cbt_access_enabled']
+            ?? ($matchingClassExams->first()['fee_policy_snapshot']['cbt_access_enabled'] ?? false));
+        $studentOwingFee = $bundleGatekeeperActive && isset($student['school_fee_cleared']) && ! $student['school_fee_cleared'];
+
+        // Live self-heal: if this student is blocked only by stale fee clearance from bundle pull time,
+        // check Cloud briefly (2s timeout, cached if offline) and unlock immediately if Bursar cleared them.
+        if (
+            $eligibleRawExams->isEmpty()
+            && ($studentOwingFee || $matchingClassExams->isNotEmpty())
+            && ! (isset($student['school_fee_cleared']) && $student['school_fee_cleared'])
+        ) {
+            $refreshed = $this->tryRefreshSingleStudentClearance($bundle, $student);
+            if ($refreshed !== null) {
+                $bundle = $refreshed['bundle'];
+                $student = $refreshed['student'];
+                $allBundleExams = collect($bundle->payload['exams'] ?? []);
+                $matchingClassExams = $allBundleExams->whereIn('id', $matchingClassExams->pluck('id')->all())->values();
+                $eligibleRawExams = $matchingClassExams
+                    ->filter(fn ($exam) => in_array((int) ($student['id'] ?? 0), array_map('intval', $exam['eligible_student_ids'] ?? []), true));
+                $studentOwingFee = $bundleGatekeeperActive && isset($student['school_fee_cleared']) && ! $student['school_fee_cleared'];
+            }
+        }
+
+        if ($eligibleRawExams->isEmpty() && ($studentOwingFee || ($matchingClassExams->isNotEmpty() && ! ($student['school_fee_cleared'] ?? false)))) {
+            $firstMatched = $matchingClassExams->first();
+            $customMsg = trim((string) ($firstMatched['fee_policy_snapshot']['cbt_message']
+                ?? ($bundle->payload['fee_policy_snapshot']['cbt_message'] ?? '')));
+
+            return response()->json([
+                'school' => [
+                    'id' => $bundle->school_id,
+                    'name' => $bundle->school_name,
+                    'active_academic_session_id' => $activeSessionId ?: null,
+                    'active_term_id' => $activeTermId ?: null,
+                ],
+                'student' => $student,
+                'exams' => [],
+                'rejection' => $student['school_fee_rejection'] ?? [
+                    'reason' => 'school_fee',
+                    'title' => 'Exam Access Restricted: School Fee Clearance Required',
+                    'message' => $customMsg !== ''
+                        ? $customMsg
+                        : 'Your student account has an outstanding school fee balance. School policy requires fee clearance before taking exams. Please contact the Bursary or School Administration to update your payment clearance.',
+                ],
+            ]);
+        }
+
+        // 3. Enforce single-computer session per student with 90-second dead-PC auto-takeover
+        $studentId = (int) $student['id'];
+        $clientSessionToken = trim((string) ($request->header('X-Student-Session-Token') ?: $request->input('session_token') ?: ''));
+        $deviceFingerprint = (string) ($request->input('device_fingerprint') ?: md5($request->ip() . '|' . ($request->userAgent() ?: 'device')));
+        $deviceName = (string) ($request->input('device_name') ?: ($request->userAgent() ? substr($request->userAgent(), 0, 100) : 'Computer'));
+        $activeSessionToken = $this->recovery()->acquireStudentSession(
+            (int) $bundle->school_id,
+            $studentId,
+            (string) ($student['reg_no'] ?? ''),
+            'offline',
+            $clientSessionToken,
+            $deviceFingerprint,
+            $deviceName,
+            $request->ip(),
+            $request->userAgent()
+        );
+
+        $eligibleExams = $eligibleRawExams
             ->map(fn ($exam) => $this->examSummary($exam, (int) $student['id'], $bundle->id))
             ->sort(function ($a, $b) {
                 // 1. Unsubmitted exams appear BEFORE submitted exams
@@ -370,21 +365,12 @@ class OfflineCbtServerController extends Controller
 
         $rejection = null;
         if (empty($eligibleExams)) {
-            if ($matchingClassExams->isNotEmpty()) {
-                // Exam exists for student's class, active session, and active term, but student was excluded from eligible_student_ids due to fees
-                $rejection = [
-                    'reason' => 'school_fee',
-                    'title' => 'Exam Access Restricted: School Fee Clearance Required',
-                    'message' => 'Your student account has an outstanding school fee balance. School policy requires fee clearance before taking exams. Please contact the Bursary or School Administration to update your payment clearance.',
-                ];
-            } else {
-                // No exam was configured or published for this class in current active session/term
-                $rejection = [
-                    'reason' => 'no_exam_set',
-                    'title' => 'No CBT Exam Scheduled for Your Class',
-                    'message' => 'There is currently no CBT exam scheduled for your class (' . ($student['class'] ?? 'your level') . ') for the current academic term. If an exam is scheduled for today, please alert your invigilator.',
-                ];
-            }
+            // No exam was configured or published for this class in current active session/term
+            $rejection = [
+                'reason' => 'no_exam_set',
+                'title' => 'No CBT Exam Scheduled for Your Class',
+                'message' => 'There is currently no CBT exam scheduled for your class (' . ($student['class'] ?? 'your level') . ') for the current academic term. If an exam is scheduled for today, please alert your invigilator.',
+            ];
         }
 
         return response()->json([
@@ -412,6 +398,18 @@ class OfflineCbtServerController extends Controller
         $bundle = $this->requireActiveBundle();
         $student = $this->studentFromBundle($bundle, (int) $data['student_id']);
         $exam = $this->examFromBundle($bundle, $examId);
+
+        if (isset($exam['status']) && strtolower((string) $exam['status']) !== 'published') {
+            return response()->json([
+                'status' => 'error',
+                'rejection' => [
+                    'reason' => 'not_published',
+                    'title' => 'Access Denied: Examination Not Published',
+                    'message' => 'This examination has not been published for students.',
+                ],
+                'message' => 'This examination has not been published for students.',
+            ], 403);
+        }
 
         // Strict security & class isolation: Verify student's class matches exam's class
         $studentClassId = (int) ($student['class_id'] ?? 0);
@@ -441,8 +439,32 @@ class OfflineCbtServerController extends Controller
             ], 402);
         }
 
-        if (!in_array((int) $student['id'], array_map('intval', $exam['eligible_student_ids'] ?? []), true)) {
+        $examGatekeeperActive = (bool) ($exam['fee_policy_snapshot']['cbt_access_enabled']
+            ?? ($bundle->payload['fee_policy_snapshot']['cbt_access_enabled'] ?? false));
+        $notEligible = ! in_array((int) $student['id'], array_map('intval', $exam['eligible_student_ids'] ?? []), true);
+        $blockedByStudentSnapshot = $examGatekeeperActive
+            && isset($student['school_fee_cleared'])
+            && ! $student['school_fee_cleared']
+            && empty($exam['fee_policy_snapshot']);
+
+        if ($notEligible || $blockedByStudentSnapshot) {
+            $refreshed = $this->tryRefreshSingleStudentClearance($bundle, $student);
+            if ($refreshed !== null) {
+                $bundle = $refreshed['bundle'];
+                $student = $refreshed['student'];
+                $exam = $this->examFromBundle($bundle, $examId);
+                $notEligible = ! in_array((int) $student['id'], array_map('intval', $exam['eligible_student_ids'] ?? []), true);
+                $blockedByStudentSnapshot = $examGatekeeperActive
+                    && isset($student['school_fee_cleared'])
+                    && ! $student['school_fee_cleared']
+                    && empty($exam['fee_policy_snapshot']);
+            }
+        }
+
+        if ($notEligible || $blockedByStudentSnapshot) {
             $isPlatformUnpaid = isset($student['platform_fee_cleared']) && ! $student['platform_fee_cleared'];
+            $customMsg = trim((string) ($exam['fee_policy_snapshot']['cbt_message']
+                ?? ($bundle->payload['fee_policy_snapshot']['cbt_message'] ?? '')));
             return response()->json([
                 'status' => 'error',
                 'rejection' => [
@@ -450,15 +472,24 @@ class OfflineCbtServerController extends Controller
                     'title' => $isPlatformUnpaid ? 'Access Denied: Platform Fee Clearance Required' : 'Access Restricted: School Fee Clearance Required',
                     'message' => $isPlatformUnpaid
                         ? 'SchoolProfit platform fee for this academic period has not been settled. Please contact school administration to clear the platform fee before taking CBT exams.'
-                        : 'School fee clearance is required before starting this exam. Please contact the school Bursary or Administration.',
+                        : ($customMsg !== '' ? $customMsg : 'School fee clearance is required before starting this exam. Please contact the school Bursary or Administration.'),
                 ],
                 'message' => $isPlatformUnpaid
                     ? 'SchoolProfit platform fee is unpaid. Contact school administration to clear the platform fee before taking CBT exams.'
-                    : 'This student is not cleared by fee policy to write this exam.',
+                    : ($customMsg !== '' ? $customMsg : 'This student is not cleared by fee policy to write this exam.'),
             ], $isPlatformUnpaid ? 402 : 403);
         }
 
-        if (!$this->examIsOpen($exam)) {
+        // Preload any local in-progress attempt before schedule/cloud checks so reopened exams stay enterable
+        $attempt = OfflineCbtAttempt::query()
+            ->where('exam_id', $examId)
+            ->where('student_id', (int) $student['id'])
+            ->where('status', 'in_progress')
+            ->latest('id')
+            ->first();
+        $hasRecoveryWindow = $this->hasActiveOfflineRecoveryWindow($examId, (int) $student['id'], $attempt);
+
+        if (! $hasRecoveryWindow && ! $this->examIsOpen($exam)) {
             return response()->json([
                 'status' => 'error',
                 'rejection' => [
@@ -489,9 +520,9 @@ class OfflineCbtServerController extends Controller
                 });
         }
 
-        // 1. Strict check: Student already completed/submitted in cloud snapshot
+        // 1. Strict check: Student already completed/submitted in cloud snapshot (unless reopened locally)
         $cloudSubmittedStudentIds = array_map('intval', $exam['submitted_student_ids'] ?? []);
-        if (in_array((int) $student['id'], $cloudSubmittedStudentIds, true)) {
+        if (! $hasRecoveryWindow && in_array((int) $student['id'], $cloudSubmittedStudentIds, true)) {
             return response()->json([
                 'status' => 'error',
                 'rejection' => [
@@ -527,28 +558,32 @@ class OfflineCbtServerController extends Controller
             $durationMinutes = 60;
         }
 
-        // 3. Resume in-progress attempt if exists (from current or previous bundle)
-        $attempt = OfflineCbtAttempt::query()
-            ->where('exam_id', $examId)
-            ->where('student_id', (int) $student['id'])
-            ->where('status', 'in_progress')
-            ->latest('id')
-            ->first();
-
         $incomingLockToken = $request->input('session_lock_token') ?: $request->header('X-CBT-Session-Lock');
+        $incomingSessionToken = trim((string) ($request->header('X-Student-Session-Token') ?: $request->input('session_token') ?: ''));
 
         if ($attempt) {
-            $elapsedSeconds = $attempt->started_at ? (int) $attempt->started_at->diffInSeconds(now()) : 0;
-            $maxAllowedSeconds = ($durationMinutes * 60) + 120; // 2 min grace
+            $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
+            $expiresAt = null;
+            if (! empty($meta['custom_expires_at'])) {
+                try {
+                    $expiresAt = Carbon::parse($meta['custom_expires_at']);
+                } catch (\Throwable $e) {
+                    $expiresAt = null;
+                }
+            }
+            if (! $expiresAt && $attempt->started_at) {
+                $expiresAt = $attempt->started_at->copy()->addMinutes($durationMinutes);
+            }
 
-            if ($elapsedSeconds > $maxAllowedSeconds) {
+            $isTimedOut = $expiresAt ? $expiresAt->copy()->addSeconds(120)->isPast() : false;
+
+            if ($isTimedOut) {
                 $answeredCount = collect($attempt->answers ?? [])
                     ->filter(fn ($a) => !empty($a['selected_option_ids']) || trim((string)($a['answer_text'] ?? '')) !== '')
                     ->count();
 
                 if ($answeredCount === 0) {
                     // Stale abandoned attempt without answers: cancel and start fresh so candidate is not trapped with 0 seconds
-                    $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
                     $meta['reset'] = [
                         'reset_at' => now()->toIso8601String(),
                         'reset_by' => 'Auto-recovery (abandoned session expired with 0 answers)',
@@ -560,7 +595,7 @@ class OfflineCbtServerController extends Controller
                     // Exam had answers and time expired: finalize submission
                     $attempt->update([
                         'status' => 'submitted',
-                        'submitted_at' => $attempt->started_at ? $attempt->started_at->copy()->addMinutes($durationMinutes) : now(),
+                        'submitted_at' => $expiresAt ?? now(),
                     ]);
 
                     return response()->json([
@@ -578,27 +613,34 @@ class OfflineCbtServerController extends Controller
                     $attempt->update(['offline_cbt_bundle_id' => $bundle->id]);
                 }
 
-                // Check multiple-device session lock
-                $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
+                // Check multiple-device session lock with 90s auto-takeover when old computer goes dark
                 $activeLockToken = $meta['session_lock_token'] ?? null;
                 $deviceTransferAuthorized = !empty($meta['device_transfer_authorized']);
+                $inactiveTakeover = $this->recovery()->isDeviceInactiveForTakeover(
+                    $meta,
+                    $attempt->updated_at ?? $attempt->started_at
+                );
 
                 if ($activeLockToken) {
                     $tokenMatches = $incomingLockToken && hash_equals((string) $activeLockToken, (string) $incomingLockToken);
                     if (! $tokenMatches) {
-                        if ($deviceTransferAuthorized) {
-                            // Authorized device transfer by administrator: bind new device
+                        if ($deviceTransferAuthorized || $inactiveTakeover) {
                             $newLockToken = bin2hex(random_bytes(24));
+                            $reasonTag = $deviceTransferAuthorized ? 'admin_authorized' : 'auto_inactivity_90s';
                             $meta['session_lock_token'] = $newLockToken;
                             $meta['device_transfer_authorized'] = false;
                             $meta['device_transfer_completed_at'] = now()->toIso8601String();
+                            $meta['device_transfer_reason'] = $reasonTag;
+                            $meta['last_device_activity_at'] = now()->toIso8601String();
+                            $meta['owner_session_token'] = $incomingSessionToken ?: ($meta['owner_session_token'] ?? null);
                             $meta['events'] = $meta['events'] ?? [];
                             $meta['events'][] = [
-                                'event_type' => 'device_transfer_completed',
+                                'event_type' => $deviceTransferAuthorized ? 'device_transfer_completed' : 'auto_device_transfer_after_inactivity',
                                 'severity' => 'medium',
                                 'metadata' => [
                                     'new_device' => $request->userAgent(),
                                     'new_ip' => $request->ip(),
+                                    'reason' => $reasonTag,
                                 ],
                                 'occurred_at' => now()->toIso8601String(),
                             ];
@@ -608,7 +650,7 @@ class OfflineCbtServerController extends Controller
                                 'metadata' => $meta,
                             ]);
                         } else {
-                            // Reject multiple-device access
+                            // Reject multiple-device access while old PC is still actively beating
                             $meta['events'] = $meta['events'] ?? [];
                             $meta['events'][] = [
                                 'event_type' => 'duplicate_device_rejected',
@@ -627,20 +669,32 @@ class OfflineCbtServerController extends Controller
                                 'rejection' => [
                                     'reason' => 'multiple_device_access',
                                     'title' => 'Active Session on Another Device',
-                                    'message' => 'This account already has an active examination session on another device. Multiple-device examination access is not permitted.',
+                                    'message' => 'This account already has an active examination session on another computer. Wait 90 seconds if that computer lost power, or ask an invigilator to unlock it.',
                                 ],
-                                'message' => 'This account already has an active examination session on another device. Multiple-device examination access is not permitted.',
+                                'message' => 'This account already has an active examination session on another computer. Wait 90 seconds if that computer switched off, or ask your invigilator to release the device.',
                             ], 403);
                         }
                     } else {
                         // Same device reconnect / reload
                         $meta['last_reconnect_at'] = now()->toIso8601String();
+                        $meta['last_device_activity_at'] = now()->toIso8601String();
+                        if ($incomingSessionToken !== '') {
+                            $meta['owner_session_token'] = $incomingSessionToken;
+                        }
                         $attempt->update(['metadata' => $meta]);
                     }
                 } else {
                     $newLockToken = bin2hex(random_bytes(24));
                     $meta['session_lock_token'] = $newLockToken;
-                    $attempt->update(['metadata' => $meta]);
+                    $meta['last_device_activity_at'] = now()->toIso8601String();
+                    if ($incomingSessionToken !== '') {
+                        $meta['owner_session_token'] = $incomingSessionToken;
+                    }
+                    $attempt->update([
+                        'device_name' => $request->userAgent(),
+                        'ip_address' => $request->ip(),
+                        'metadata' => $meta,
+                    ]);
                 }
             }
         }
@@ -663,6 +717,8 @@ class OfflineCbtServerController extends Controller
                 'answers' => [],
                 'metadata' => [
                     'session_lock_token' => $lockToken,
+                    'last_device_activity_at' => now()->toIso8601String(),
+                    'owner_session_token' => $incomingSessionToken !== '' ? $incomingSessionToken : null,
                     'device_fingerprint' => hash('sha256', ($request->ip() ?? '') . '|' . ($request->userAgent() ?? '')),
                     'created_device' => $request->userAgent(),
                     'created_ip' => $request->ip(),
@@ -685,19 +741,8 @@ class OfflineCbtServerController extends Controller
         $attempt = $this->attemptByUuid($uuid);
         abort_unless($attempt->status === 'in_progress', 422, 'This offline attempt is no longer active.');
 
-        $incomingLockToken = $request->input('session_lock_token') ?: $request->header('X-CBT-Session-Lock');
-        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
-        $activeLockToken = $meta['session_lock_token'] ?? null;
-        if ($activeLockToken && (! $incomingLockToken || ! hash_equals((string) $activeLockToken, (string) $incomingLockToken))) {
-            return response()->json([
-                'status' => 'error',
-                'rejection' => [
-                    'reason' => 'multiple_device_access',
-                    'title' => 'Active Session on Another Device',
-                    'message' => 'This account already has an active examination session on another device. Multiple-device examination access is not permitted.',
-                ],
-                'message' => 'This account already has an active examination session on another device. Multiple-device examination access is not permitted.',
-            ], 403);
+        if ($lockResp = $this->enforceOfflineDeviceLock($request, $attempt)) {
+            return $lockResp;
         }
 
         $data = $request->validate([
@@ -772,19 +817,8 @@ class OfflineCbtServerController extends Controller
         $attempt = $this->attemptByUuid($uuid);
         abort_unless($attempt->status === 'in_progress', 422, 'This offline attempt is no longer active.');
 
-        $incomingLockToken = $request->input('session_lock_token') ?: $request->header('X-CBT-Session-Lock');
-        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
-        $activeLockToken = $meta['session_lock_token'] ?? null;
-        if ($activeLockToken && (! $incomingLockToken || ! hash_equals((string) $activeLockToken, (string) $incomingLockToken))) {
-            return response()->json([
-                'status' => 'error',
-                'rejection' => [
-                    'reason' => 'multiple_device_access',
-                    'title' => 'Active Session on Another Device',
-                    'message' => 'This account already has an active examination session on another device. Multiple-device examination access is not permitted.',
-                ],
-                'message' => 'This account already has an active examination session on another device. Multiple-device examination access is not permitted.',
-            ], 403);
+        if ($lockResp = $this->enforceOfflineDeviceLock($request, $attempt)) {
+            return $lockResp;
         }
 
         $metadata = is_array($attempt->metadata) ? $attempt->metadata : [];
@@ -815,28 +849,57 @@ class OfflineCbtServerController extends Controller
         $attempt = $this->attemptByUuid($uuid);
         abort_unless($attempt->status === 'in_progress', 422, 'This offline attempt has already been submitted.');
 
-        $incomingLockToken = $request->input('session_lock_token') ?: $request->header('X-CBT-Session-Lock');
-        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
-        $activeLockToken = $meta['session_lock_token'] ?? null;
-        if ($activeLockToken && (! $incomingLockToken || ! hash_equals((string) $activeLockToken, (string) $incomingLockToken))) {
-            return response()->json([
-                'status' => 'error',
-                'rejection' => [
-                    'reason' => 'multiple_device_access',
-                    'title' => 'Active Session on Another Device',
-                    'message' => 'This account already has an active examination session on another device. Multiple-device examination access is not permitted.',
-                ],
-                'message' => 'This account already has an active examination session on another device. Multiple-device examination access is not permitted.',
-            ], 403);
+        if ($lockResp = $this->enforceOfflineDeviceLock($request, $attempt, false)) {
+            return $lockResp;
+        }
+
+        // Accept final answers snapshot from client on submit so no answer is lost after transient Wi-Fi drops
+        $incomingAnswers = $request->input('answers');
+        if (is_array($incomingAnswers) && $incomingAnswers !== []) {
+            $merged = [];
+            foreach (($attempt->answers ?? []) as $existingAns) {
+                $qId = (int) ($existingAns['question_id'] ?? 0);
+                if ($qId > 0) {
+                    $merged[$qId] = $existingAns;
+                }
+            }
+            foreach ($incomingAnswers as $clientAns) {
+                if (! is_array($clientAns)) {
+                    continue;
+                }
+                $qId = (int) ($clientAns['question_id'] ?? 0);
+                if ($qId <= 0) {
+                    continue;
+                }
+                $selectedOptionIds = array_values(array_map('intval', is_array($clientAns['selected_option_ids'] ?? null) ? $clientAns['selected_option_ids'] : []));
+                $answerText = isset($clientAns['answer_text']) ? (string) $clientAns['answer_text'] : null;
+                if ($selectedOptionIds !== [] || trim((string) $answerText) !== '') {
+                    $merged[$qId] = [
+                        'question_id' => $qId,
+                        'selected_option_ids' => $selectedOptionIds,
+                        'answer_text' => $answerText,
+                    ];
+                }
+            }
+            $attempt->answers = array_values($merged);
+            $attempt->save();
         }
 
         $bundle = $this->activeBundle();
         $exam = $bundle ? collect($bundle->payload['exams'] ?? [])->firstWhere('id', (int) $attempt->exam_id) : null;
-        $scoreData = $exam ? $this->computeOfflineAttemptScore($attempt, $exam) : ['score' => 0.0, 'total_marks' => 0.0];
+        $student = $bundle ? collect($bundle->payload['students'] ?? [])->first(fn ($item) => (int) ($item['id'] ?? 0) === (int) $attempt->student_id) : null;
+        $scoreData = $exam
+            ? $this->computeOfflineAttemptScore($attempt, $exam)
+            : ['score' => 0.0, 'total_marks' => 0.0, 'objective_questions_count' => 0, 'correct_count' => 0, 'has_theory' => false];
 
         $metadata = is_array($attempt->metadata) ? $attempt->metadata : [];
         $metadata['score'] = $scoreData['score'];
         $metadata['total_marks'] = $scoreData['total_marks'] > 0 ? $scoreData['total_marks'] : (float) ($metadata['total_marks'] ?? 0);
+        $metadata['objective_score'] = $scoreData['score'];
+        $metadata['objective_total_marks'] = $metadata['total_marks'];
+        $metadata['objective_questions_count'] = $scoreData['objective_questions_count'];
+        $metadata['correct_count'] = $scoreData['correct_count'];
+        $metadata['has_theory'] = $scoreData['has_theory'];
 
         $updateData = [
             'status' => 'submitted',
@@ -852,54 +915,155 @@ class OfflineCbtServerController extends Controller
         }
 
         $attempt->update($updateData);
+        $freshAttempt = $attempt->fresh();
 
         return response()->json([
             'message' => 'Offline CBT exam submitted.',
-            'attempt' => $this->attemptPayload($attempt->fresh()),
+            'attempt' => $this->attemptPayload($freshAttempt),
+            'objective_result' => $this->buildOfflineObjectiveResultPayload($freshAttempt, $exam ?? [], $student, true),
         ]);
     }
 
     private function computeOfflineAttemptScore(OfflineCbtAttempt $attempt, array $exam): array
     {
-        $questions = collect($exam['questions'] ?? [])->keyBy('id');
-        $answers = collect($attempt->answers ?: []);
+        $questions = $exam['questions'] ?? [];
+        $answersByQuestionId = [];
+        foreach (($attempt->answers ?: []) as $ans) {
+            if (is_array($ans) && isset($ans['question_id'])) {
+                $answersByQuestionId[(int) $ans['question_id']] = $ans;
+            }
+        }
+
         $totalMarks = 0.0;
         $totalScore = 0.0;
+        $objectiveQuestionsCount = 0;
+        $correctCount = 0;
+        $hasTheory = false;
 
-        foreach ($questions as $qId => $q) {
+        foreach ($questions as $q) {
+            $qId = (int) ($q['id'] ?? 0);
             if (($q['question_type'] ?? '') === 'theory') {
+                $hasTheory = true;
                 continue;
             }
+            $objectiveQuestionsCount++;
             $marks = (float) ($q['marks'] ?? 1.0);
             $totalMarks += $marks;
 
-            $ans = $answers->firstWhere('question_id', (int) $qId);
+            $ans = $answersByQuestionId[$qId] ?? null;
             if (! $ans) {
                 continue;
             }
 
-            $correctIds = collect($q['options'] ?? [])
-                ->where('is_correct', true)
-                ->pluck('id')
-                ->map(fn ($id) => (int) $id)
-                ->sort()
-                ->values()
-                ->all();
+            if (($q['question_type'] ?? '') === 'fill_blank') {
+                $accepted = [];
+                foreach (($q['correct_answer'] ?? []) as $text) {
+                    $normalized = mb_strtolower(trim((string) $text));
+                    if ($normalized !== '') {
+                        $accepted[] = $normalized;
+                    }
+                }
+                $given = mb_strtolower(trim((string) ($ans['answer_text'] ?? '')));
+                if ($accepted !== [] && $given !== '' && in_array($given, $accepted, true)) {
+                    $totalScore += $marks;
+                    $correctCount++;
+                }
+                continue;
+            }
 
-            $selectedIds = collect($ans['selected_option_ids'] ?? [])
-                ->map(fn ($id) => (int) $id)
-                ->sort()
-                ->values()
-                ->all();
+            $correctIds = [];
+            foreach (($q['options'] ?? []) as $opt) {
+                if (! empty($opt['is_correct']) && isset($opt['id'])) {
+                    $correctIds[] = (int) $opt['id'];
+                }
+            }
+            sort($correctIds);
+
+            $selectedIds = [];
+            foreach (($ans['selected_option_ids'] ?? []) as $id) {
+                $selectedIds[] = (int) $id;
+            }
+            sort($selectedIds);
 
             if ($correctIds !== [] && $correctIds === $selectedIds) {
                 $totalScore += $marks;
+                $correctCount++;
             }
         }
 
         return [
             'score' => round($totalScore, 2),
             'total_marks' => round($totalMarks, 2),
+            'objective_questions_count' => $objectiveQuestionsCount,
+            'correct_count' => $correctCount,
+            'has_theory' => $hasTheory && ((bool) ($exam['include_theory'] ?? true)),
+        ];
+    }
+
+    /**
+     * Build normalized objective score payload for offline student portal & CBT server runner.
+     *
+     * @return array<string, mixed>
+     */
+    private function buildOfflineObjectiveResultPayload(OfflineCbtAttempt $attempt, array $exam, ?array $student = null, bool $forceRecalculate = false): array
+    {
+        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
+        $hasCachedSummary = ! $forceRecalculate
+            && $attempt->score !== null
+            && isset($meta['objective_questions_count']);
+
+        $scoreData = ($hasCachedSummary || empty($exam))
+            ? [
+                'score' => (float) ($attempt->score ?? ($meta['objective_score'] ?? 0.0)),
+                'total_marks' => (float) ($attempt->total_marks ?? ($meta['objective_total_marks'] ?? 0.0)),
+                'objective_questions_count' => (int) ($meta['objective_questions_count'] ?? 0),
+                'correct_count' => (int) ($meta['correct_count'] ?? 0),
+                'has_theory' => (bool) ($meta['has_theory'] ?? false),
+            ]
+            : $this->computeOfflineAttemptScore($attempt, $exam);
+
+        $objectiveScore = $attempt->score !== null
+            ? (float) $attempt->score
+            : (isset($meta['objective_score']) ? (float) $meta['objective_score'] : (float) ($meta['score'] ?? $scoreData['score']));
+        $objectiveTotalMarks = $attempt->total_marks !== null && (float) $attempt->total_marks > 0
+            ? (float) $attempt->total_marks
+            : (isset($meta['objective_total_marks']) && (float) $meta['objective_total_marks'] > 0
+                ? (float) $meta['objective_total_marks']
+                : ((float) ($meta['total_marks'] ?? 0) > 0 ? (float) $meta['total_marks'] : (float) $scoreData['total_marks']));
+
+        $percentage = $objectiveTotalMarks > 0
+            ? round(($objectiveScore / $objectiveTotalMarks) * 100, 1)
+            : 0.0;
+
+        $candidateName = trim((string) ($student['name'] ?? trim(($student['firstname'] ?? '') . ' ' . ($student['surname'] ?? ''))));
+        if ($candidateName === '') {
+            $candidateName = $attempt->student_reg_no ?: null;
+        }
+
+        $subjectName = is_array($exam['subject'] ?? null)
+            ? ($exam['subject']['name'] ?? null)
+            : ($exam['subject'] ?? null);
+        $className = is_array($exam['class'] ?? null)
+            ? ($exam['class']['name'] ?? null)
+            : ($student['class'] ?? ($exam['class'] ?? null));
+
+        return [
+            'attempt_id' => $attempt->id,
+            'offline_attempt_uuid' => $attempt->offline_attempt_uuid,
+            'exam_id' => (int) $attempt->exam_id,
+            'exam_title' => $exam['title'] ?? ('Exam #' . $attempt->exam_id),
+            'subject_name' => $subjectName,
+            'class_name' => $className,
+            'student_name' => $candidateName,
+            'student_reg_no' => $attempt->student_reg_no ?: ($student['reg_no'] ?? null),
+            'objective_score' => round($objectiveScore, 2),
+            'objective_total_marks' => round($objectiveTotalMarks, 2),
+            'percentage' => $percentage,
+            'objective_questions_count' => (int) ($meta['objective_questions_count'] ?? $scoreData['objective_questions_count']),
+            'correct_count' => (int) ($meta['correct_count'] ?? $scoreData['correct_count']),
+            'has_theory' => (bool) ($meta['has_theory'] ?? $scoreData['has_theory']),
+            'status' => $attempt->status,
+            'submitted_at' => optional($attempt->submitted_at)->toIso8601String(),
         ];
     }
 
@@ -955,7 +1119,7 @@ class OfflineCbtServerController extends Controller
             'admin_password' => ['nullable', 'string'],
         ]);
 
-        $cloudUrl = rtrim(($data['cloud_url'] ?? null) ?: (config('app.url') && !in_array(parse_url(config('app.url'), PHP_URL_HOST), ['localhost', '127.0.0.1']) ? config('app.url') : 'https://gradequestschool.com.ng'), '/');
+        $cloudUrl = rtrim(($data['cloud_url'] ?? null) ?: (config('app.url') && !in_array(parse_url(config('app.url'), PHP_URL_HOST), ['localhost', '127.0.0.1']) ? config('app.url') : 'https://schoolprofit.ng'), '/');
         $endpoint = $cloudUrl . '/api/cbt/offline/direct-sync/bundle';
 
         try {
@@ -977,6 +1141,8 @@ class OfflineCbtServerController extends Controller
             abort_unless(is_array($bundle), 422, 'Cloud server did not return a valid exam package.');
             abort_unless(is_array($bundle['students'] ?? null), 422, 'Cloud bundle contains no student data.');
             abort_unless(is_array($bundle['exams'] ?? null), 422, 'Cloud bundle contains no exam data.');
+
+            $bundle['cloud_sync_url'] = $cloudUrl;
 
             $record = DB::transaction(function () use ($bundle) {
                 OfflineCbtBundle::query()->update(['is_active' => false]);
@@ -1305,79 +1471,78 @@ class OfflineCbtServerController extends Controller
 
     public function detectNetworkInterfaces(): array
     {
-        $ips = collect(gethostbynamel(gethostname()) ?: []);
+        return Cache::remember('offline_cbt_network_interfaces', 20, function () {
+            $ips = collect();
 
-        // On Windows, if offline or on a hotspot without active external DNS, gethostbynamel() often fails.
-        // Fallback to ipconfig to parse all active network adapter IPv4 addresses reliably:
-        if (PHP_OS_FAMILY === 'Windows') {
-            $output = [];
-            @exec('ipconfig 2>&1', $output);
-            foreach ($output as $line) {
-                if (preg_match('/IPv4 Address[ .:]+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/i', $line, $matches)) {
-                    $ips->push(trim($matches[1]));
+            if (PHP_OS_FAMILY === 'Windows') {
+                $output = [];
+                @exec('ipconfig 2>&1', $output);
+                foreach ($output as $line) {
+                    if (preg_match('/IPv4 Address[ .:]+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/i', $line, $matches)) {
+                        $ips->push(trim($matches[1]));
+                    }
+                }
+            } else {
+                $output = [];
+                @exec("hostname -I 2>/dev/null", $output);
+                if (!empty($output[0])) {
+                    foreach (explode(' ', trim($output[0])) as $candidate) {
+                        $ips->push(trim($candidate));
+                    }
                 }
             }
-        } else {
-            $output = [];
-            @exec("hostname -I 2>/dev/null", $output);
-            if (!empty($output[0])) {
-                foreach (explode(' ', trim($output[0])) as $candidate) {
-                    $ips->push(trim($candidate));
-                }
-            }
-        }
 
-        return $ips
-            ->merge([$_SERVER['SERVER_ADDR'] ?? null])
-            ->filter()
-            ->map(fn ($ip) => trim((string) $ip))
-            ->filter(fn ($ip) => filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4))
-            ->reject(fn ($ip) => str_starts_with($ip, '127.') || str_starts_with($ip, '169.254.'))
-            ->unique()
-            ->values()
-            ->all();
+            if ($ips->isEmpty()) {
+                $ips = collect(gethostbynamel(gethostname()) ?: []);
+            }
+
+            return $ips
+                ->merge([$_SERVER['SERVER_ADDR'] ?? null])
+                ->filter()
+                ->map(fn ($ip) => trim((string) $ip))
+                ->filter(fn ($ip) => filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4))
+                ->reject(fn ($ip) => str_starts_with($ip, '127.') || str_starts_with($ip, '169.254.'))
+                ->unique()
+                ->values()
+                ->all();
+        });
     }
 
     public function detectInternetConnectivity(): array
     {
-        $hasInternet = false;
-        $latencyMs = null;
-        $checkedEndpoint = null;
-        $start = microtime(true);
+        return Cache::remember('offline_cbt_internet_probe', 45, function () {
+            $hasInternet = false;
+            $latencyMs = null;
+            $checkedEndpoint = null;
+            $start = microtime(true);
 
-        $probes = [
-            ['host' => '1.1.1.1', 'port' => 53],
-            ['host' => '8.8.8.8', 'port' => 53],
-            ['host' => 'gradequestschool.com.ng', 'port' => 443],
-        ];
+            $probes = [
+                ['host' => '1.1.1.1', 'port' => 53],
+                ['host' => '8.8.8.8', 'port' => 53],
+            ];
 
-        foreach ($probes as $probe) {
-            $socket = @fsockopen($probe['host'], $probe['port'], $errno, $errstr, 1.2);
-            if ($socket) {
-                $hasInternet = true;
-                $latencyMs = (int) round((microtime(true) - $start) * 1000);
-                $checkedEndpoint = "{$probe['host']}:{$probe['port']}";
-                @fclose($socket);
-                break;
+            foreach ($probes as $probe) {
+                $socket = @fsockopen($probe['host'], $probe['port'], $errno, $errstr, 0.25);
+                if ($socket) {
+                    $hasInternet = true;
+                    $latencyMs = (int) round((microtime(true) - $start) * 1000);
+                    $checkedEndpoint = "{$probe['host']}:{$probe['port']}";
+                    @fclose($socket);
+                    break;
+                }
             }
-        }
 
-        $dnsWorking = false;
-        if ($hasInternet) {
-            $dnsTest = @gethostbyname('dns.google');
-            $dnsWorking = ($dnsTest !== 'dns.google');
-        }
-
-        return [
-            'has_internet' => $hasInternet,
-            'dns_working' => $dnsWorking,
-            'latency_ms' => $latencyMs,
-            'checked_endpoint' => $checkedEndpoint,
-            'mode' => $hasInternet ? 'online' : 'offline_mode',
-            'explanation' => $hasInternet
-                ? 'External internet connectivity is active. Cloud sync is available.'
-                : 'Computer is operating in Offline CBT Mode. External internet is unavailable, but local examinations, timers, and candidate access are fully functional.',
-        ];
+            return [
+                'has_internet' => $hasInternet,
+                'dns_working' => $hasInternet,
+                'latency_ms' => $latencyMs,
+                'checked_endpoint' => $checkedEndpoint,
+                'mode' => $hasInternet ? 'online' : 'offline_mode',
+                'explanation' => $hasInternet
+                    ? 'External internet connectivity is active. Cloud sync is available.'
+                    : 'Computer is operating in Offline CBT Mode. External internet is unavailable, but local examinations, timers, and candidate access are fully functional.',
+            ];
+        });
     }
 
     public function networkCheck(): JsonResponse
@@ -1468,14 +1633,35 @@ class OfflineCbtServerController extends Controller
                 });
         }
 
-        $cloudSubmittedStudentIds = array_map('intval', $exam['submitted_student_ids'] ?? []);
-        $submittedInCloud = in_array($studentId, $cloudSubmittedStudentIds, true);
-        $submittedLocally = OfflineCbtAttempt::query()
+        $localInProgressAttempt = OfflineCbtAttempt::query()
             ->where('exam_id', $examId)
             ->where('student_id', $studentId)
-            ->where('status', 'submitted')
-            ->exists();
+            ->where('status', 'in_progress')
+            ->orderByDesc('id')
+            ->first();
+        $hasRecoveryWindow = $this->hasActiveOfflineRecoveryWindow($examId, $studentId, $localInProgressAttempt);
+
+        $cloudSubmittedStudentIds = array_map('intval', $exam['submitted_student_ids'] ?? []);
+        $submittedInCloud = ! $hasRecoveryWindow && in_array($studentId, $cloudSubmittedStudentIds, true);
+        $localSubmittedAttempt = OfflineCbtAttempt::query()
+            ->where('exam_id', $examId)
+            ->where('student_id', $studentId)
+            ->whereIn('status', ['submitted', 'auto_submitted'])
+            ->orderByDesc('id')
+            ->first();
+        $submittedLocally = (bool) $localSubmittedAttempt;
         $submitted = $submittedInCloud || $submittedLocally;
+        $objectiveResult = null;
+        if ($localSubmittedAttempt) {
+            $bundle = $this->activeBundle();
+            $studentObj = $bundle
+                ? collect($bundle->payload['students'] ?? [])->first(fn ($item) => (int) ($item['id'] ?? 0) === $studentId)
+                : null;
+            $objectiveResult = $this->buildOfflineObjectiveResultPayload($localSubmittedAttempt, $exam, $studentObj);
+        }
+
+        $isOpen = $hasRecoveryWindow ? true : $this->examIsOpen($exam);
+        $isExpired = $hasRecoveryWindow ? false : $this->examIsExpired($exam);
 
         return [
             'id' => (int) ($exam['id'] ?? 0),
@@ -1489,11 +1675,12 @@ class OfflineCbtServerController extends Controller
             'term' => is_array($exam['term'] ?? null) ? ($exam['term']['name'] ?? null) : ($exam['term'] ?? null),
             'academic_session' => is_array($exam['academic_session'] ?? null) ? ($exam['academic_session']['name'] ?? null) : ($exam['academic_session'] ?? null),
             'schedules' => $exam['schedules'] ?? [],
-            'is_open' => $this->examIsOpen($exam),
-            'is_upcoming' => $this->examIsUpcoming($exam),
-            'is_expired' => $this->examIsExpired($exam),
+            'is_open' => $isOpen,
+            'is_upcoming' => $hasRecoveryWindow ? false : $this->examIsUpcoming($exam),
+            'is_expired' => $isExpired,
             'schedule_summary' => $this->scheduleSummary($exam),
             'submitted' => $submitted,
+            'objective_result' => $objectiveResult,
         ];
     }
 
@@ -1505,6 +1692,17 @@ class OfflineCbtServerController extends Controller
 
         $objectiveQuestions = $allQuestions
             ->filter(fn ($q) => ($q['question_type'] ?? 'single_choice') !== 'theory')
+            ->map(function ($q) {
+                unset($q['correct_answer'], $q['explanation']);
+                $q['options'] = collect($q['options'] ?? [])
+                    ->map(function ($opt) {
+                        unset($opt['is_correct']);
+                        return $opt;
+                    })
+                    ->values()
+                    ->all();
+                return $q;
+            })
             ->values()
             ->all();
 
@@ -1589,14 +1787,18 @@ class OfflineCbtServerController extends Controller
             }
         }
 
-        $startedAt = $attempt->started_at;
+        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
         $remainingSeconds = $durationMinutes * 60;
-        if ($startedAt) {
-            $elapsed = (int) $startedAt->diffInSeconds(now());
+        if (! empty($meta['custom_expires_at'])) {
+            try {
+                $remainingSeconds = max(0, (int) now()->diffInSeconds(Carbon::parse($meta['custom_expires_at']), false));
+            } catch (\Throwable $e) {
+                $remainingSeconds = $durationMinutes * 60;
+            }
+        } elseif ($attempt->started_at) {
+            $elapsed = (int) $attempt->started_at->diffInSeconds(now());
             $remainingSeconds = max(0, ($durationMinutes * 60) - $elapsed);
         }
-
-        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
 
         return [
             'id' => $attempt->id,
@@ -1606,6 +1808,7 @@ class OfflineCbtServerController extends Controller
             'answers' => $attempt->answers ?: [],
             'started_at' => optional($attempt->started_at)->toIso8601String(),
             'submitted_at' => optional($attempt->submitted_at)->toIso8601String(),
+            'expires_at' => $meta['custom_expires_at'] ?? ($attempt->started_at ? $attempt->started_at->copy()->addMinutes($durationMinutes)->toIso8601String() : null),
             'duration_minutes' => $durationMinutes,
             'remaining_seconds' => $remainingSeconds,
             'server_time' => now()->toIso8601String(),
@@ -1617,43 +1820,83 @@ class OfflineCbtServerController extends Controller
         $this->ensureEnabled();
 
         $bundle = $this->activeBundle();
-        $limit = min(300, max(10, (int) $request->input('limit', 150)));
+        $limit = min(10000, max(10, (int) $request->input('limit', 5000)));
+        $examIdFilter = (int) $request->input('exam_id', 0);
+        $includeDetails = $request->boolean('include_details', false);
+
+        $examsById = [];
+        $studentsById = [];
+        if ($bundle && is_array($bundle->payload)) {
+            foreach ($bundle->payload['exams'] ?? [] as $item) {
+                if (isset($item['id'])) {
+                    $examsById[(int) $item['id']] = $item;
+                }
+            }
+            foreach ($bundle->payload['students'] ?? [] as $item) {
+                if (isset($item['id'])) {
+                    $studentsById[(int) $item['id']] = $item;
+                }
+            }
+        }
+
+        // Build full attempted-pair index across ALL stored attempts for this school
+        // so rows past any display limit are never misclassified as "Not Started".
+        $attemptedPairs = [];
+        OfflineCbtAttempt::query()
+            ->when($bundle?->school_id, fn ($q) => $q->where('school_id', $bundle->school_id))
+            ->when($examIdFilter > 0, fn ($q) => $q->where('exam_id', $examIdFilter))
+            ->select(['exam_id', 'student_id'])
+            ->distinct()
+            ->get()
+            ->each(function ($pair) use (&$attemptedPairs) {
+                $attemptedPairs[$pair->exam_id . '_' . $pair->student_id] = true;
+            });
 
         $dbAttempts = OfflineCbtAttempt::query()
             ->when($bundle?->school_id, fn ($q) => $q->where('school_id', $bundle->school_id))
+            ->when($examIdFilter > 0, fn ($q) => $q->where('exam_id', $examIdFilter))
             ->orderByDesc('id')
             ->limit($limit)
             ->get();
 
-        $attemptedPairs = [];
+        $now = now();
 
-        $mappedAttempts = $dbAttempts->map(function (OfflineCbtAttempt $attempt) use ($bundle, &$attemptedPairs) {
+        $mappedAttempts = $dbAttempts->map(function (OfflineCbtAttempt $attempt) use ($examsById, $studentsById, &$attemptedPairs, $includeDetails, $now) {
             $attemptedPairs[$attempt->exam_id . '_' . $attempt->student_id] = true;
 
-            $exam = $bundle ? collect($bundle->payload['exams'] ?? [])->first(fn ($item) => (int) ($item['id'] ?? 0) === (int) $attempt->exam_id) : null;
-            $student = $bundle ? collect($bundle->payload['students'] ?? [])->first(fn ($item) => (int) ($item['id'] ?? 0) === (int) $attempt->student_id) : null;
+            $exam = $examsById[(int) $attempt->exam_id] ?? null;
+            $student = $studentsById[(int) $attempt->student_id] ?? null;
 
-            $answeredCount = collect($attempt->answers ?? [])
-                ->filter(fn ($a) => !empty($a['selected_option_ids']) || trim((string)($a['answer_text'] ?? '')) !== '')
-                ->count();
+            $answeredCount = 0;
+            foreach (($attempt->answers ?? []) as $a) {
+                if (!empty($a['selected_option_ids']) || trim((string)($a['answer_text'] ?? '')) !== '') {
+                    $answeredCount++;
+                }
+            }
 
             $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
-            $events = $meta['events'] ?? [];
-            $hasCrashErrors = collect($events)->contains(fn ($e) =>
-                in_array($e['severity'] ?? '', ['high', 'critical']) ||
-                str_contains(strtolower($e['event_type'] ?? ''), 'error') ||
-                str_contains(strtolower($e['event_type'] ?? ''), 'crash')
-            );
+            $events = is_array($meta['events'] ?? null) ? $meta['events'] : [];
+            $hasCrashErrors = false;
+            foreach ($events as $e) {
+                $sev = $e['severity'] ?? '';
+                $evtType = strtolower((string) ($e['event_type'] ?? ''));
+                if (in_array($sev, ['high', 'critical'], true) || str_contains($evtType, 'error') || str_contains($evtType, 'crash')) {
+                    $hasCrashErrors = true;
+                    break;
+                }
+            }
 
             // Technical fault suspected: accidental premature submission with 0 answers or crash events logged
             $technicalFaultSuspected = ($attempt->status === 'submitted' && $answeredCount === 0) || ($attempt->status === 'submitted' && $hasCrashErrors);
 
-            $candidateName = trim($student['name'] ?? trim(($student['firstname'] ?? '') . ' ' . ($student['surname'] ?? '')));
+            $candidateName = trim(($student['name'] ?? '') ?: trim(($student['firstname'] ?? '') . ' ' . ($student['surname'] ?? '')));
             if ($candidateName === '') {
                 $candidateName = $attempt->student_reg_no ? "Candidate ({$attempt->student_reg_no})" : "Candidate #{$attempt->student_id}";
             }
 
-            $subjectName = $exam['subject']['name'] ?? ($exam['subject'] ?? ($exam['title'] ?? 'N/A'));
+            $subjectName = is_array($exam['subject'] ?? null)
+                ? ($exam['subject']['name'] ?? ($exam['title'] ?? 'N/A'))
+                : ($exam['subject'] ?? ($exam['title'] ?? 'N/A'));
 
             $statusKey = $attempt->status;
             $statusLabel = 'In Progress';
@@ -1666,11 +1909,26 @@ class OfflineCbtServerController extends Controller
                 $statusLabel = 'In Progress';
             }
 
-            $scoreVal = $attempt->score !== null ? (float) $attempt->score : ($meta['score'] ?? null);
-            $totalMarksVal = $attempt->total_marks !== null ? (float) $attempt->total_marks : ($meta['total_marks'] ?? null);
+            $showScore = in_array($statusKey, ['submitted', 'auto_submitted', 'exceptionally_reset'], true);
+            $scoreVal = null;
+            $totalMarksVal = null;
+            $objectiveQuestionsCount = null;
+            $correctCount = null;
+            $percentage = null;
+            $hasTheory = !empty($exam['include_theory']);
+
+            if ($showScore) {
+                $objResult = $this->buildOfflineObjectiveResultPayload($attempt, $exam ?? [], $student);
+                $scoreVal = $objResult['objective_score'];
+                $totalMarksVal = $objResult['objective_total_marks'] > 0 ? $objResult['objective_total_marks'] : null;
+                $objectiveQuestionsCount = $objResult['objective_questions_count'];
+                $correctCount = $objResult['correct_count'];
+                $percentage = $totalMarksVal ? $objResult['percentage'] : null;
+                $hasTheory = $objResult['has_theory'];
+            }
 
             $started = $attempt->started_at;
-            $ended = $attempt->submitted_at ?? now();
+            $ended = $attempt->submitted_at ?? $now;
             $durationSec = $started ? (int) $started->diffInSeconds($ended) : 0;
 
             return [
@@ -1686,8 +1944,14 @@ class OfflineCbtServerController extends Controller
                 'status' => $statusKey,
                 'raw_status' => $attempt->status,
                 'status_label' => $statusLabel,
-                'score' => $statusKey === 'submitted' || $statusKey === 'exceptionally_reset' ? $scoreVal : null,
+                'score' => $scoreVal,
                 'total_marks' => $totalMarksVal,
+                'objective_score' => $scoreVal,
+                'objective_total_marks' => $totalMarksVal,
+                'objective_questions_count' => $objectiveQuestionsCount,
+                'correct_count' => $correctCount,
+                'percentage' => $percentage,
+                'has_theory' => $hasTheory,
                 'started_at' => optional($attempt->started_at)->toIso8601String(),
                 'submitted_at' => optional($attempt->submitted_at)->toIso8601String(),
                 'duration_seconds' => $durationSec,
@@ -1698,56 +1962,69 @@ class OfflineCbtServerController extends Controller
                 'ip_address' => $attempt->ip_address,
                 'technical_fault_suspected' => $technicalFaultSuspected,
                 'device_transfer_authorized' => !empty($meta['device_transfer_authorized']),
-                'metadata' => $meta,
-                'events' => $events,
+                'metadata' => $includeDetails ? $meta : null,
+                'events' => $includeDetails ? $events : [],
                 'technical_recovery' => $meta['technical_recovery'] ?? null,
             ];
         });
 
-        // Unstarted candidates from active bundle
+        // Unstarted (and Cloud-synced) candidates from active bundle using O(1) lookup maps
         $unstartedCandidates = [];
-        if ($bundle && !empty($bundle->payload['exams'])) {
-            foreach ($bundle->payload['exams'] as $bExam) {
-                $eId = (int) ($bExam['id'] ?? 0);
-                $subjName = $bExam['subject']['name'] ?? ($bExam['subject'] ?? ($bExam['title'] ?? 'N/A'));
-                foreach ($bExam['eligible_student_ids'] ?? [] as $sId) {
-                    $sId = (int) $sId;
-                    if (!isset($attemptedPairs[$eId . '_' . $sId])) {
-                        $studentObj = collect($bundle->payload['students'] ?? [])->firstWhere('id', $sId);
-                        $candName = trim($studentObj['name'] ?? trim(($studentObj['firstname'] ?? '') . ' ' . ($studentObj['surname'] ?? '')));
-                        if ($candName === '') {
-                            $candName = !empty($studentObj['reg_no']) ? "Candidate ({$studentObj['reg_no']})" : "Candidate #{$sId}";
-                        }
-                        $unstartedCandidates[] = [
-                            'id' => null,
-                            'offline_attempt_uuid' => 'unstarted_' . $eId . '_' . $sId,
-                            'exam_id' => $eId,
-                            'exam_title' => $bExam['title'] ?? 'Exam',
-                            'subject' => $subjName,
-                            'student_id' => $sId,
-                            'student_name' => $candName,
-                            'student_reg_no' => $studentObj['reg_no'] ?? null,
-                            'class_name' => $studentObj['class'] ?? ($bExam['class']['name'] ?? ($bExam['class'] ?? null)),
-                            'status' => 'not_started',
-                            'raw_status' => 'not_started',
-                            'status_label' => 'Not Started',
-                            'score' => null,
-                            'total_marks' => null,
-                            'started_at' => null,
-                            'submitted_at' => null,
-                            'duration_seconds' => 0,
-                            'duration_formatted' => '—',
-                            'answered_count' => 0,
-                            'total_questions' => count($bExam['questions'] ?? []),
-                            'device_name' => null,
-                            'ip_address' => null,
-                            'technical_fault_suspected' => false,
-                            'device_transfer_authorized' => false,
-                            'metadata' => null,
-                            'events' => [],
-                            'technical_recovery' => null,
-                        ];
+        foreach ($examsById as $eId => $bExam) {
+            if ($examIdFilter > 0 && (int) $eId !== $examIdFilter) {
+                continue;
+            }
+            $subjName = is_array($bExam['subject'] ?? null)
+                ? ($bExam['subject']['name'] ?? ($bExam['title'] ?? 'N/A'))
+                : ($bExam['subject'] ?? ($bExam['title'] ?? 'N/A'));
+            $classNameFallback = is_array($bExam['class'] ?? null)
+                ? ($bExam['class']['name'] ?? null)
+                : ($bExam['class'] ?? null);
+            $qCount = count($bExam['questions'] ?? []);
+            $examTitle = $bExam['title'] ?? 'Exam';
+            $cloudSubmittedSet = array_flip(array_map('intval', $bExam['submitted_student_ids'] ?? []));
+            $cloudResetSet = array_flip(array_map('intval', $bExam['reset_student_ids'] ?? []));
+
+            foreach ($bExam['eligible_student_ids'] ?? [] as $sId) {
+                $sId = (int) $sId;
+                if (!isset($attemptedPairs[$eId . '_' . $sId])) {
+                    $studentObj = $studentsById[$sId] ?? null;
+                    $candName = trim(($studentObj['name'] ?? '') ?: trim(($studentObj['firstname'] ?? '') . ' ' . ($studentObj['surname'] ?? '')));
+                    if ($candName === '') {
+                        $candName = !empty($studentObj['reg_no']) ? "Candidate ({$studentObj['reg_no']})" : "Candidate #{$sId}";
                     }
+                    $isSubmittedInCloud = isset($cloudSubmittedSet[$sId]) && !isset($cloudResetSet[$sId]);
+                    $unstartedCandidates[] = [
+                        'id' => null,
+                        'offline_attempt_uuid' => ($isSubmittedInCloud ? 'cloud_submitted_' : 'unstarted_') . $eId . '_' . $sId,
+                        'exam_id' => $eId,
+                        'exam_title' => $examTitle,
+                        'subject' => $subjName,
+                        'student_id' => $sId,
+                        'student_name' => $candName,
+                        'student_reg_no' => $studentObj['reg_no'] ?? null,
+                        'class_name' => $studentObj['class'] ?? $classNameFallback,
+                        'status' => $isSubmittedInCloud ? 'submitted' : 'not_started',
+                        'raw_status' => $isSubmittedInCloud ? 'submitted' : 'not_started',
+                        'status_label' => $isSubmittedInCloud ? 'Submitted (Cloud)' : 'Not Started',
+                        'score' => null,
+                        'total_marks' => null,
+                        'objective_score' => null,
+                        'objective_total_marks' => null,
+                        'started_at' => null,
+                        'submitted_at' => null,
+                        'duration_seconds' => 0,
+                        'duration_formatted' => '—',
+                        'answered_count' => 0,
+                        'total_questions' => $qCount,
+                        'device_name' => null,
+                        'ip_address' => null,
+                        'technical_fault_suspected' => false,
+                        'device_transfer_authorized' => false,
+                        'metadata' => null,
+                        'events' => [],
+                        'technical_recovery' => null,
+                    ];
                 }
             }
         }
@@ -1838,6 +2115,263 @@ class OfflineCbtServerController extends Controller
         ]);
     }
 
+    private function recovery(): CbtSessionRecoveryService
+    {
+        return app(CbtSessionRecoveryService::class);
+    }
+
+    private function enforceOfflineDeviceLock(Request $request, OfflineCbtAttempt $attempt, bool $refreshActivity = true): ?JsonResponse
+    {
+        $incomingLockToken = $request->input('session_lock_token') ?: $request->header('X-CBT-Session-Lock');
+        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
+        $activeLockToken = $meta['session_lock_token'] ?? null;
+
+        if ($activeLockToken && (! $incomingLockToken || ! hash_equals((string) $activeLockToken, (string) $incomingLockToken))) {
+            return response()->json([
+                'status' => 'error',
+                'rejection' => [
+                    'reason' => 'multiple_device_access',
+                    'title' => 'Active Session on Another Device',
+                    'message' => 'This examination session is active on another computer or was transferred after inactivity.',
+                ],
+                'message' => 'This account already has an active examination session on another device.',
+            ], 403);
+        }
+
+        if ($refreshActivity) {
+            $meta['last_device_activity_at'] = now()->toIso8601String();
+            $attempt->update(['metadata' => $meta]);
+        }
+
+        return null;
+    }
+
+    private function hasActiveOfflineRecoveryWindow(int $examId, int $studentId, ?OfflineCbtAttempt $inProgressAttempt = null): bool
+    {
+        if ($inProgressAttempt) {
+            $meta = is_array($inProgressAttempt->metadata) ? $inProgressAttempt->metadata : [];
+            if (! empty($meta['reopened_history'])) {
+                if (empty($meta['custom_expires_at'])) {
+                    return true;
+                }
+                try {
+                    if (Carbon::parse($meta['custom_expires_at'])->isFuture()) {
+                        return true;
+                    }
+                } catch (\Throwable $e) {
+                    return true;
+                }
+            }
+        }
+
+        $latestCancelled = OfflineCbtAttempt::query()
+            ->where('exam_id', $examId)
+            ->where('student_id', $studentId)
+            ->where('status', 'cancelled')
+            ->orderByDesc('id')
+            ->first(['metadata']);
+
+        $freshUntil = $latestCancelled?->metadata['fresh_retake_window_until'] ?? null;
+        if (! empty($freshUntil)) {
+            try {
+                return Carbon::parse($freshUntil)->isFuture();
+            } catch (\Throwable $e) {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private function applyOfflineRecovery(OfflineCbtAttempt $attempt, array $options): OfflineCbtAttempt
+    {
+        $mode = $options['mode'] ?? 'reopen_continue';
+        $timeMode = $options['time_mode'] ?? 'remaining';
+        $adminName = trim((string) ($options['admin_name'] ?? 'Offline CBT Administrator')) ?: 'Offline CBT Administrator';
+        $reason = trim((string) ($options['reason'] ?? 'Outage / technical interruption recovery.')) ?: 'Outage / technical interruption recovery.';
+
+        $answeredCount = collect($attempt->answers ?? [])
+            ->filter(fn ($a) => ! empty($a['selected_option_ids']) || trim((string) ($a['answer_text'] ?? '')) !== '')
+            ->count();
+
+        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
+        $meta['events'] = $meta['events'] ?? [];
+
+        if ($mode === 'reset_fresh') {
+            $meta['technical_recovery'] = [
+                'authorized_at' => now()->toIso8601String(),
+                'authorized_by' => $adminName,
+                'mode' => 'reset_fresh',
+                'reason' => $reason,
+                'original_score' => $attempt->score ?? ($meta['score'] ?? null),
+                'original_status' => $attempt->status,
+                'original_submitted_at' => optional($attempt->submitted_at)->toIso8601String(),
+                'answered_count' => $answeredCount,
+            ];
+            $meta['fresh_retake_window_until'] = now()->addHours(12)->toIso8601String();
+            $meta['events'][] = [
+                'event_type' => 'fresh_reset_authorized_by_admin',
+                'severity' => 'high',
+                'metadata' => ['authorized_by' => $adminName, 'reason' => $reason, 'answered_count' => $answeredCount],
+                'occurred_at' => now()->toIso8601String(),
+            ];
+            unset($meta['session_lock_token'], $meta['owner_session_token'], $meta['last_device_activity_at']);
+
+            $attempt->update([
+                'status' => 'cancelled',
+                'metadata' => $meta,
+            ]);
+
+            $this->recovery()->releaseStudentSessions((int) $attempt->student_id, (int) $attempt->school_id, 'offline_attempt_reset_fresh', $adminName);
+
+            return $attempt->fresh();
+        }
+
+        abort_unless(
+            in_array($attempt->status, ['submitted', 'auto_submitted', 'in_progress'], true),
+            422,
+            'Only submitted or in-progress attempts can be reopened.'
+        );
+
+        $durationMinutes = 60;
+        $bundle = $this->activeBundle();
+        if ($bundle) {
+            $exam = collect($bundle->payload['exams'] ?? [])->first(fn ($item) => (int) ($item['id'] ?? 0) === (int) $attempt->exam_id);
+            if ($exam && ! empty($exam['duration_minutes'])) {
+                $durationMinutes = (int) $exam['duration_minutes'];
+            }
+        }
+
+        $grantedSeconds = $this->recovery()->calculateReopenDurationSeconds(
+            $durationMinutes,
+            $attempt->started_at,
+            $attempt->submitted_at,
+            null,
+            $timeMode,
+            isset($options['extra_minutes']) ? (int) $options['extra_minutes'] : null,
+            isset($options['custom_minutes']) ? (int) $options['custom_minutes'] : null,
+            $meta
+        );
+
+        $newExpiresAt = now()->addSeconds($grantedSeconds);
+        $history = is_array($meta['reopened_history'] ?? null) ? $meta['reopened_history'] : [];
+        $history[] = [
+            'reopened_at' => now()->toIso8601String(),
+            'reopened_by' => $adminName,
+            'time_mode' => $timeMode,
+            'granted_seconds' => $grantedSeconds,
+            'previous_status' => $attempt->status,
+            'previous_score' => $attempt->score ?? ($meta['score'] ?? null),
+            'answered_count' => $answeredCount,
+            'reason' => $reason,
+        ];
+        $meta['reopened_history'] = $history;
+        $meta['custom_expires_at'] = $newExpiresAt->toIso8601String();
+        $meta['device_transfer_authorized'] = true;
+        $meta['events'][] = [
+            'event_type' => 'attempt_reopened_by_admin',
+            'severity' => 'medium',
+            'metadata' => end($history),
+            'occurred_at' => now()->toIso8601String(),
+        ];
+        unset($meta['session_lock_token'], $meta['owner_session_token'], $meta['last_device_activity_at']);
+
+        $updateData = [
+            'status' => 'in_progress',
+            'submitted_at' => null,
+            'metadata' => $meta,
+        ];
+        if (Schema::hasColumn('offline_cbt_attempts', 'is_synced')) {
+            $updateData['is_synced'] = false;
+        }
+        if (Schema::hasColumn('offline_cbt_attempts', 'synced_at')) {
+            $updateData['synced_at'] = null;
+        }
+
+        $attempt->update($updateData);
+        $this->recovery()->releaseStudentSessions((int) $attempt->student_id, (int) $attempt->school_id, 'offline_attempt_reopened', $adminName);
+
+        return $attempt->fresh();
+    }
+
+    /**
+     * Reopen a submitted offline exam (keep answers) or perform an admin-approved fresh reset.
+     */
+    public function reopenAttempt(Request $request, string $uuid): JsonResponse
+    {
+        $this->ensureEnabled();
+        $attempt = $this->attemptByUuid($uuid);
+
+        $data = $request->validate([
+            'mode' => ['nullable', Rule::in(['reopen_continue', 'reset_fresh'])],
+            'time_mode' => ['nullable', Rule::in(['remaining', 'add_minutes', 'custom_minutes', 'full_duration'])],
+            'extra_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'custom_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'reason' => ['nullable', 'string', 'min:3', 'max:500'],
+            'admin_name' => ['nullable', 'string', 'max:120'],
+        ]);
+
+        $mode = $data['mode'] ?? 'reopen_continue';
+        $updated = $this->applyOfflineRecovery($attempt, $data);
+
+        return response()->json([
+            'message' => $mode === 'reset_fresh'
+                ? 'Fresh reset completed. Original attempt is preserved in audit logs and the student may start from 0.'
+                : 'Exam reopened for candidate with existing answers preserved.',
+            'attempt' => $this->attemptPayload($updated),
+        ]);
+    }
+
+    /**
+     * Bulk reopen or reset submitted offline attempts after a power/network outage.
+     */
+    public function bulkReopenAttempts(Request $request): JsonResponse
+    {
+        $this->ensureEnabled();
+        $bundle = $this->activeBundle();
+
+        $data = $request->validate([
+            'exam_id' => ['nullable', 'integer'],
+            'attempt_uuids' => ['nullable', 'array'],
+            'attempt_uuids.*' => ['string'],
+            'mode' => ['nullable', Rule::in(['reopen_continue', 'reset_fresh'])],
+            'time_mode' => ['nullable', Rule::in(['remaining', 'add_minutes', 'custom_minutes', 'full_duration'])],
+            'extra_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'custom_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'reason' => ['nullable', 'string', 'min:3', 'max:500'],
+            'admin_name' => ['nullable', 'string', 'max:120'],
+        ]);
+
+        $query = OfflineCbtAttempt::query()
+            ->when($bundle?->school_id, fn ($q) => $q->where('school_id', $bundle->school_id))
+            ->whereIn('status', ['submitted', 'auto_submitted']);
+
+        if (! empty($data['exam_id'])) {
+            $query->where('exam_id', (int) $data['exam_id']);
+        }
+        if (! empty($data['attempt_uuids'])) {
+            $query->whereIn('offline_attempt_uuid', $data['attempt_uuids']);
+        }
+
+        $targets = $query->get();
+        abort_if($targets->isEmpty(), 422, 'No submitted attempts matched to reopen.');
+
+        DB::transaction(function () use ($targets, $data) {
+            foreach ($targets as $att) {
+                $this->applyOfflineRecovery($att, $data);
+            }
+        });
+
+        $mode = $data['mode'] ?? 'reopen_continue';
+
+        return response()->json([
+            'message' => $mode === 'reset_fresh'
+                ? ('Fresh reset completed for ' . $targets->count() . ' candidate(s).')
+                : ('Reopened exam (with saved answers preserved) for ' . $targets->count() . ' candidate(s).'),
+            'reopened_count' => $targets->count(),
+        ]);
+    }
+
     /**
      * Authorize exceptional technical-fault recovery
      */
@@ -1847,68 +2381,24 @@ class OfflineCbtServerController extends Controller
         $attempt = $this->attemptByUuid($uuid);
 
         $data = $request->validate([
-            'reason' => ['required', 'string', 'min:10', 'max:500'],
+            'reason' => ['required', 'string', 'min:3', 'max:500'],
             'admin_name' => ['nullable', 'string', 'max:120'],
         ]);
 
-        $answeredCount = collect($attempt->answers ?? [])
-            ->filter(fn ($a) => !empty($a['selected_option_ids']) || trim((string)($a['answer_text'] ?? '')) !== '')
-            ->count();
-
-        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
-        $events = $meta['events'] ?? [];
-        $technicalFaultEvents = collect($events)->filter(fn ($e) =>
-            str_contains(strtolower($e['event_type'] ?? ''), 'crash') ||
-            str_contains(strtolower($e['event_type'] ?? ''), 'system_error') ||
-            str_contains(strtolower($e['event_type'] ?? ''), 'runtime_error') ||
-            str_contains(strtolower($e['event_type'] ?? ''), 'hardware_fault')
-        );
-        $hasCrashErrors = $technicalFaultEvents->isNotEmpty();
-
-        if ($answeredCount > 0 && !$hasCrashErrors) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Exceptional recovery denied: Attempt inspection indicates normal examination activity with ' . $answeredCount . ' answered question(s). Under the strict one-attempt policy, resets are strictly prohibited.',
-            ], 422);
-        }
-
-        $adminName = !empty($data['admin_name']) ? $data['admin_name'] : 'Offline CBT Administrator';
-
-        // Preserve original attempt with full audit trail (NEVER delete)
-        $meta['technical_recovery'] = [
-            'authorized_at' => now()->toIso8601String(),
-            'authorized_by' => $adminName,
+        $updated = $this->applyOfflineRecovery($attempt, [
+            'mode' => 'reset_fresh',
             'reason' => $data['reason'],
-            'original_score' => $attempt->score ?? ($meta['score'] ?? null),
-            'original_status' => $attempt->status,
-            'original_submitted_at' => optional($attempt->submitted_at)->toIso8601String(),
-            'answered_count' => $answeredCount,
-        ];
-
-        $meta['events'] = $events;
-        $meta['events'][] = [
-            'event_type' => 'exceptional_recovery_authorized',
-            'severity' => 'high',
-            'metadata' => [
-                'authorized_by' => $adminName,
-                'reason' => $data['reason'],
-            ],
-            'occurred_at' => now()->toIso8601String(),
-        ];
-
-        $attempt->update([
-            'status' => 'cancelled',
-            'metadata' => $meta,
+            'admin_name' => $data['admin_name'] ?? 'Offline CBT Administrator',
         ]);
 
         return response()->json([
-            'message' => 'Exceptional recovery authorized. Original attempt preserved in audit log. The candidate may now retake the examination.',
-            'attempt' => $this->attemptPayload($attempt->fresh()),
+            'message' => 'Fresh reset authorized. Original attempt preserved in audit logs. The candidate may now retake the examination.',
+            'attempt' => $this->attemptPayload($updated),
         ]);
     }
 
     /**
-     * Authorize device transfer for an in-progress attempt
+     * Authorize device transfer for an in-progress attempt and release any active login session lock.
      */
     public function authorizeDeviceTransfer(Request $request, string $uuid): JsonResponse
     {
@@ -1916,30 +2406,32 @@ class OfflineCbtServerController extends Controller
         $attempt = $this->attemptByUuid($uuid);
         abort_unless($attempt->status === 'in_progress', 422, 'Device transfer can only be authorized for in-progress examination sessions.');
 
+        $adminName = trim((string) $request->input('admin_name', 'Offline CBT Administrator')) ?: 'Offline CBT Administrator';
         $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
         $meta['device_transfer_authorized'] = true;
         $meta['device_transfer_authorized_at'] = now()->toIso8601String();
+        unset($meta['last_device_activity_at'], $meta['owner_session_token']);
         $meta['events'] = $meta['events'] ?? [];
         $meta['events'][] = [
             'event_type' => 'device_transfer_authorized_by_admin',
             'severity' => 'medium',
             'metadata' => [
                 'authorized_at' => now()->toIso8601String(),
-                'authorized_by' => $request->input('admin_name', 'Offline CBT Administrator'),
+                'authorized_by' => $adminName,
             ],
             'occurred_at' => now()->toIso8601String(),
         ];
 
         $attempt->update(['metadata' => $meta]);
+        $this->recovery()->releaseStudentSessions((int) $attempt->student_id, (int) $attempt->school_id, 'device_transfer_authorized', $adminName);
 
         return response()->json([
-            'message' => 'Device transfer authorized. The candidate can now log in on a new device to resume this examination.',
+            'message' => 'Device lock released. The candidate can now log in on a new computer immediately.',
         ]);
     }
 
     public function resetAttempt(Request $request, string $uuid): JsonResponse
     {
-        // Route legacy reset attempts through strict technical recovery validation
         return $this->authorizeTechnicalRecovery($request, $uuid);
     }
 
@@ -1948,7 +2440,7 @@ class OfflineCbtServerController extends Controller
         $this->ensureEnabled();
 
         $data = $request->validate([
-            'reason' => ['required', 'string', 'min:10', 'max:255'],
+            'reason' => ['required', 'string', 'min:3', 'max:255'],
             'admin_name' => ['nullable', 'string', 'max:120'],
         ]);
 
@@ -1959,31 +2451,15 @@ class OfflineCbtServerController extends Controller
             ->get();
 
         foreach ($attempts as $attempt) {
-            $answeredCount = collect($attempt->answers ?? [])
-                ->filter(fn ($a) => !empty($a['selected_option_ids']) || trim((string)($a['answer_text'] ?? '')) !== '')
-                ->count();
-
-            if ($answeredCount > 0) {
-                return response()->json([
-                    'message' => 'Reset prohibited: Student attempt has ' . $answeredCount . ' answered questions. Under the strict one-attempt policy, resets are strictly prohibited.',
-                ], 422);
-            }
-
-            $metadata = is_array($attempt->metadata) ? $attempt->metadata : [];
-            $metadata['technical_recovery'] = [
-                'authorized_at' => now()->toIso8601String(),
-                'authorized_by' => $data['admin_name'] ?? 'Offline CBT Administrator',
+            $this->applyOfflineRecovery($attempt, [
+                'mode' => 'reset_fresh',
                 'reason' => $data['reason'],
-                'original_score' => $attempt->score ?? ($metadata['score'] ?? null),
-            ];
-            $attempt->update([
-                'status' => 'cancelled',
-                'metadata' => $metadata,
+                'admin_name' => $data['admin_name'] ?? 'Offline CBT Administrator',
             ]);
         }
 
         return response()->json([
-            'message' => 'Candidate exam attempt exceptionally reset under technical fault policy.',
+            'message' => 'Candidate exam attempt reset cleanly.',
             'count' => $attempts->count(),
         ]);
     }
@@ -2130,6 +2606,19 @@ class OfflineCbtServerController extends Controller
             'ip_address' => $request->ip(),
         ]);
 
+        OfflineCbtAttempt::where('student_id', $session->student_id)
+            ->where('status', 'in_progress')
+            ->get()
+            ->each(function (OfflineCbtAttempt $att) use ($token) {
+                $meta = is_array($att->metadata) ? $att->metadata : [];
+                $ownerToken = (string) ($meta['owner_session_token'] ?? '');
+                if ($ownerToken === '' || hash_equals($ownerToken, $token)) {
+                    $meta['owner_session_token'] = $token;
+                    $meta['last_device_activity_at'] = now()->toIso8601String();
+                    $att->update(['metadata' => $meta]);
+                }
+            });
+
         return response()->json(['status' => 'ok', 'last_activity_at' => now()->toIso8601String()]);
     }
 
@@ -2169,20 +2658,62 @@ class OfflineCbtServerController extends Controller
         $reason = $request->input('reason', 'admin_override');
         $adminIdentifier = $request->input('released_by', 'admin_console');
 
+        $this->recovery()->releaseStudentSessions($studentId, null, $reason, $adminIdentifier);
+
+        OfflineCbtAttempt::where('student_id', $studentId)
+            ->where('status', 'in_progress')
+            ->get()
+            ->each(function (OfflineCbtAttempt $att) {
+                $meta = is_array($att->metadata) ? $att->metadata : [];
+                $meta['device_transfer_authorized'] = true;
+                $meta['device_transfer_authorized_at'] = now()->toIso8601String();
+                unset($meta['last_device_activity_at'], $meta['owner_session_token']);
+                $att->update(['metadata' => $meta]);
+            });
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Student session and exam device lock released successfully. The student may now log in on another computer.',
+        ]);
+    }
+
+    public function releaseAllSessions(Request $request): JsonResponse
+    {
+        $this->ensureEnabled();
+        $bundle = $this->activeBundle();
+        $adminIdentifier = $request->input('released_by', 'admin_console');
+        $releasedSessions = 0;
+
         if (Schema::hasTable('cbt_student_sessions')) {
-            CbtStudentSession::where('student_id', $studentId)
-                ->where('is_active', true)
+            $releasedSessions = CbtStudentSession::where('is_active', true)
+                ->when($bundle?->school_id, fn ($q) => $q->where('school_id', $bundle->school_id))
                 ->update([
                     'is_active' => false,
                     'released_at' => now(),
-                    'release_reason' => $reason,
+                    'release_reason' => 'bulk_admin_release',
                     'released_by' => $adminIdentifier,
                 ]);
         }
 
+        $unlockedAttempts = 0;
+        OfflineCbtAttempt::query()
+            ->when($bundle?->school_id, fn ($q) => $q->where('school_id', $bundle->school_id))
+            ->where('status', 'in_progress')
+            ->get()
+            ->each(function (OfflineCbtAttempt $att) use (&$unlockedAttempts) {
+                $meta = is_array($att->metadata) ? $att->metadata : [];
+                $meta['device_transfer_authorized'] = true;
+                $meta['device_transfer_authorized_at'] = now()->toIso8601String();
+                unset($meta['last_device_activity_at'], $meta['owner_session_token']);
+                $att->update(['metadata' => $meta]);
+                $unlockedAttempts++;
+            });
+
         return response()->json([
             'status' => 'success',
-            'message' => 'Student session released successfully. The student may now log in on another computer.',
+            'released_sessions' => $releasedSessions,
+            'unlocked_attempts' => $unlockedAttempts,
+            'message' => "Released {$releasedSessions} login session(s) and unlocked {$unlockedAttempts} in-progress exam(s).",
         ]);
     }
 
@@ -2200,5 +2731,146 @@ class OfflineCbtServerController extends Controller
             ->get();
 
         return response()->json(['sessions' => $sessions]);
+    }
+
+    public function refreshClearances(Request $request): JsonResponse
+    {
+        $this->ensureEnabled();
+
+        $data = $request->validate([
+            'cloud_url' => ['nullable', 'string'],
+        ]);
+
+        $bundle = $this->requireActiveBundle();
+        $licenseKey = trim((string) ($bundle->license_key ?? ($bundle->payload['license']['license_key'] ?? '')));
+        abort_unless($licenseKey !== '', 422, 'Active bundle is missing its license key.');
+
+        $cloudUrl = rtrim(($data['cloud_url'] ?? null) ?: ($bundle->payload['cloud_sync_url'] ?? 'https://schoolprofit.ng'), '/');
+        $response = Http::withoutVerifying()
+            ->acceptJson()
+            ->connectTimeout(4)
+            ->timeout(15)
+            ->post($cloudUrl . '/api/cbt/offline/direct-sync/clearances', [
+                'license_key' => $licenseKey,
+            ]);
+
+        if ($response->failed()) {
+            return response()->json([
+                'message' => $response->json('message') ?: 'Failed to refresh student clearances from Cloud.',
+            ], 422);
+        }
+
+        $freshStudents = collect($response->json('students') ?? [])->keyBy(fn ($s) => (int) ($s['id'] ?? 0));
+        $freshExams = collect($response->json('exams') ?? [])->keyBy(fn ($e) => (int) ($e['id'] ?? 0));
+
+        $payload = is_array($bundle->payload) ? $bundle->payload : [];
+        $payload['students'] = collect($payload['students'] ?? [])
+            ->filter(function ($st) use ($freshStudents) {
+                $f = $freshStudents->get((int) ($st['id'] ?? 0));
+                if ($f && isset($f['student_status']) && strtolower((string) $f['student_status']) !== 'active') {
+                    return false;
+                }
+                return ! isset($st['student_status']) || strtolower((string) $st['student_status']) === 'active';
+            })
+            ->map(function ($st) use ($freshStudents) {
+                $f = $freshStudents->get((int) ($st['id'] ?? 0));
+                return $f ? array_merge($st, $f) : $st;
+            })
+            ->values()
+            ->all();
+
+        $payload['exams'] = collect($payload['exams'] ?? [])->map(function ($ex) use ($freshExams) {
+            $f = $freshExams->get((int) ($ex['id'] ?? 0));
+            if ($f && isset($f['eligible_student_ids'])) {
+                $ex['eligible_student_ids'] = $f['eligible_student_ids'];
+            }
+            return $ex;
+        })->values()->all();
+
+        $bundle->update(['payload' => $payload]);
+
+        return response()->json([
+            'message' => 'Student fee clearances refreshed from Cloud successfully.',
+            'checked_at' => $response->json('checked_at'),
+            'students_count' => count($payload['students']),
+        ]);
+    }
+
+    private function tryRefreshSingleStudentClearance(OfflineCbtBundle $bundle, array $student): ?array
+    {
+        $licenseKey = trim((string) ($bundle->license_key ?? ($bundle->payload['license']['license_key'] ?? '')));
+        if ($licenseKey === '' || empty($student['reg_no']) || Cache::get('offline_cloud_clearance_down')) {
+            return null;
+        }
+
+        $cloudUrl = rtrim((string) ($bundle->payload['cloud_sync_url'] ?? 'https://schoolprofit.ng'), '/');
+
+        try {
+            $response = Http::withoutVerifying()
+                ->acceptJson()
+                ->connectTimeout(1)
+                ->timeout(2)
+                ->post($cloudUrl . '/api/cbt/offline/direct-sync/clearances', [
+                    'license_key' => $licenseKey,
+                    'student_reg_no' => $student['reg_no'],
+                ]);
+
+            if ($response->failed()) {
+                return null;
+            }
+
+            $fresh = $response->json('student');
+            if (! is_array($fresh)) {
+                return null;
+            }
+
+            $fresh['platform_fee_cleared'] = (bool) ($fresh['platform_fee_cleared'] ?? false);
+            $fresh['school_fee_cleared'] = (bool) ($fresh['school_fee_cleared'] ?? false);
+            if (! $fresh['school_fee_cleared'] || ! $fresh['platform_fee_cleared']) {
+                return null;
+            }
+
+            $studentId = (int) ($student['id'] ?? 0);
+            $updatedStudent = array_merge($student, $fresh);
+            $studentClassId = (int) ($updatedStudent['class_id'] ?? 0);
+            $studentSectionId = (int) ($updatedStudent['section_id'] ?? 0);
+            $studentDeptId = (int) ($updatedStudent['department_id'] ?? 0);
+
+            $payload = is_array($bundle->payload) ? $bundle->payload : [];
+            $payload['students'] = collect($payload['students'] ?? [])->map(
+                fn ($row) => (int) ($row['id'] ?? 0) === $studentId ? $updatedStudent : $row
+            )->values()->all();
+
+            $payload['exams'] = collect($payload['exams'] ?? [])->map(function ($ex) use ($studentId, $studentClassId, $studentSectionId, $studentDeptId) {
+                $examClassId = (int) ($ex['class_id'] ?? ($ex['class']['id'] ?? 0));
+                $examSectionId = (int) ($ex['section_id'] ?? ($ex['section']['id'] ?? 0));
+                $examClassSectionId = (int) ($ex['class']['section_id'] ?? 0);
+                $examDeptId = (int) ($ex['department_id'] ?? ($ex['department']['id'] ?? 0));
+
+                $classMatch = $studentClassId > 0 && $examClassId === $studentClassId;
+                $secMatch = $examSectionId <= 0 || $examSectionId === $studentSectionId || ($examClassSectionId > 0 && $examClassSectionId === $examSectionId);
+                $deptMatch = $examDeptId <= 0 || $examDeptId === $studentDeptId;
+
+                if ($classMatch && $secMatch && $deptMatch) {
+                    $ids = array_map('intval', $ex['eligible_student_ids'] ?? []);
+                    if (! in_array($studentId, $ids, true)) {
+                        $ids[] = $studentId;
+                    }
+                    $ex['eligible_student_ids'] = array_values(array_unique($ids));
+                }
+
+                return $ex;
+            })->values()->all();
+
+            $bundle->update(['payload' => $payload]);
+
+            return [
+                'bundle' => $bundle->fresh(),
+                'student' => $updatedStudent,
+            ];
+        } catch (\Throwable $e) {
+            Cache::put('offline_cloud_clearance_down', true, now()->addSeconds(30));
+            return null;
+        }
     }
 }

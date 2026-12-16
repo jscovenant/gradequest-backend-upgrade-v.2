@@ -13,6 +13,13 @@ class Term extends Model
     protected $casts = [
         'archived_at' => 'datetime',
     ];
+
+    protected $appends = ['is_current'];
+
+    public function getIsCurrentAttribute(): bool
+    {
+        return strtolower((string) ($this->status ?? '')) === 'active';
+    }
  
     use BelongsToSchool;
     use HasFactory;

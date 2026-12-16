@@ -27,6 +27,13 @@ class OnlineFeePaymentController extends Controller
         ]);
 
         $studentFee = StudentFee::findOrFail($validated['student_fee_id']);
+        $school = $studentFee->student?->school ?? \App\Models\SchoolSetting::find($studentFee->school_id);
+        if ($school && ! ($school->online_payment_enabled ?? true)) {
+            return response()->json([
+                'message' => 'Online fee payment is currently disabled for this school. Please contact the school administration or pay via direct bank transfer.',
+                'online_payment_enabled' => false,
+            ], 403);
+        }
 
         try {
             $result = $this->feePaymentService->initialize(

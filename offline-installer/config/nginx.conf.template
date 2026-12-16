@@ -3,7 +3,7 @@ pid ../../run/nginx.pid;
 error_log ../../logs/nginx-error.log;
 
 events {
-    worker_connections  1024;
+    worker_connections  2048;
 }
 
 http {
@@ -15,9 +15,27 @@ http {
     client_max_body_size 100m;
     access_log ../../logs/nginx-access.log;
 
+    upstream php_pool {
+        least_conn;
+        server 127.0.0.1:9123 max_fails=2 fail_timeout=5s;
+        server 127.0.0.1:9124 max_fails=2 fail_timeout=5s;
+        server 127.0.0.1:9125 max_fails=2 fail_timeout=5s;
+        server 127.0.0.1:9126 max_fails=2 fail_timeout=5s;
+        server 127.0.0.1:9127 max_fails=2 fail_timeout=5s;
+        server 127.0.0.1:9128 max_fails=2 fail_timeout=5s;
+        server 127.0.0.1:9129 max_fails=2 fail_timeout=5s;
+        server 127.0.0.1:9130 max_fails=2 fail_timeout=5s;
+    }
+
     server {
         listen       0.0.0.0:8088 default_server;
         server_name  _ localhost 127.0.0.1;
+
+        location = /api/offline-cbt/ping {
+            default_type application/json;
+            add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+            return 200 '{"status":"connected"}';
+        }
 
         location /api {
             root   __INSTALL_DIR__/app/backend/public;
@@ -36,8 +54,11 @@ http {
 
         location ~ \.php$ {
             root           __INSTALL_DIR__/app/backend/public;
-            fastcgi_pass   127.0.0.1:9123;
+            fastcgi_pass   php_pool;
             fastcgi_index  index.php;
+            fastcgi_connect_timeout 10s;
+            fastcgi_read_timeout 120s;
+            fastcgi_next_upstream error timeout;
             fastcgi_param  SCRIPT_FILENAME $document_root$fastcgi_script_name;
             include        __NGINX_DIR__/conf/fastcgi_params;
         }

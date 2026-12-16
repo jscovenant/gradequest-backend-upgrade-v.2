@@ -11,6 +11,7 @@ use Illuminate\Foundation\Auth\User as Authenticatable;
 use Laravel\Sanctum\HasApiTokens;
 use App\Traits\HasSubscriptionUsageGuard;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 
 class User extends Authenticatable
@@ -133,6 +134,52 @@ public function scopeWithRole(Builder $query, string $role): Builder
     return $query->whereRaw('LOWER(role) = ?', [strtolower($role)]);
 }
 
+/**
+ * Constrain a user query to currently active (non-graduated, non-withdrawn, non-archived) students.
+ */
+public static function applyActiveStudentFilter($query, string $tablePrefix = 'users'): void
+{
+    $col = fn (string $name) => $tablePrefix !== '' ? "{$tablePrefix}.{$name}" : $name;
+
+    $query->where($col('status'), 1)
+        ->where(function ($q) use ($col) {
+            $q->whereNull($col('student_status'))
+              ->orWhere($col('student_status'), '')
+              ->orWhereRaw("LOWER(TRIM({$col('student_status')})) = ?", ['active']);
+        });
+
+    if (Schema::hasColumn('users', 'archived_at')) {
+        $query->whereNull($col('archived_at'));
+    }
+    if (Schema::hasColumn('users', 'deleted_at')) {
+        $query->whereNull($col('deleted_at'));
+    }
+}
+
+public function scopeActiveStudent(Builder $query): Builder
+{
+    self::applyActiveStudentFilter($query, $query->getModel()->getTable());
+    return $query;
+}
+
+public static function isActiveStudentRecord(object $student): bool
+{
+    $statusInt = isset($student->status) ? (int) $student->status : 1;
+    $studStatus = strtolower(trim((string) ($student->student_status ?? 'active')));
+    if ($statusInt !== 1 || ($studStatus !== '' && $studStatus !== 'active')) {
+        return false;
+    }
+    if (! empty($student->archived_at) || ! empty($student->deleted_at)) {
+        return false;
+    }
+    return true;
+}
+
+public function isActiveStudentAccount(): bool
+{
+    return self::isActiveStudentRecord($this);
+}
+
 public function isSuperAdminUser(): bool
 {
     $norm = self::normalizeRole($this->role);
@@ -155,6 +202,17 @@ public function isOperator(): bool
 {
     $norm = self::normalizeRole($this->role);
     return $norm === 'operator';
+}
+
+public function isBillingProprietor(): bool
+{
+    $norm = self::normalizeRole($this->role);
+    return in_array($norm, ['super_admin', 'platform_staff', 'proprietor'], true);
+}
+
+public function canPayStudentPlatformFeeViaWallet(): bool
+{
+    return $this->isBillingProprietor() || $this->isOperator();
 }
 
 public function isBursar(): bool
@@ -469,6 +527,11 @@ public function schoolsetting()
             return true;
         }
 
+        $roleNorm = strtolower(str_replace(['-', ' '], '_', $this->role ?? ''));
+        if ($roleNorm === 'subject_teacher') {
+            return false;
+        }
+
         return $this->teacherEnrollments()
             ->where('level_id', $classId)
             ->where(function ($q) {
@@ -501,6 +564,19 @@ public function schoolsetting()
      */
     public function assignedClassTeacherLevelIds(): array
     {
+        if ($this->isAdminOrPrincipal()) {
+            return StudentClass::where('school_id', $this->school_id)
+                ->where('status', 'active')
+                ->pluck('id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+        }
+
+        $roleNorm = strtolower(str_replace(['-', ' '], '_', $this->role ?? ''));
+        if ($roleNorm === 'subject_teacher') {
+            return [];
+        }
+
         return $this->teacherEnrollments()
             ->where(function ($q) {
                 $q->whereIn('enroll', ['1', 1, true])->orWhereNull('enroll');

@@ -62,7 +62,14 @@ public function findByAdmissionNo($admissionNo)
     // For Teacher: fetch assigned class IDs
     $allowedLevelIds = collect();
     $roleNorm = strtolower((string) ($auth->role ?? ''));
-    if (in_array($roleNorm, ['teacher', 'class_teacher', 'subject_teacher'], true)) {
+
+    if ($roleNorm === 'subject_teacher') {
+        return response()->json([
+            'message' => 'Subject teachers are not authorized to access term result entry. Result entry is handled exclusively by the assigned Class Teacher.',
+        ], 403);
+    }
+
+    if (in_array($roleNorm, ['teacher', 'class_teacher'], true)) {
         $allowedLevelIds = TeacherEnrollment::query()
             ->where(function ($q) use ($auth) {
                 $q->whereIn('school_id', [(int) $auth->school_id, 0])->orWhereNull('school_id');
@@ -80,7 +87,7 @@ public function findByAdmissionNo($admissionNo)
 
         if ($allowedLevelIds->isEmpty()) {
             return response()->json([
-                'message' => 'No class assigned to this teacher. Please contact Admin.',
+                'message' => 'No class assigned to this teacher as a Class Teacher. Please contact Admin.',
             ], 403);
         }
     }
@@ -88,8 +95,9 @@ public function findByAdmissionNo($admissionNo)
     // Build student query (multi-tenant safe)
     $studentQuery = User::query()
         ->where('reg_no', $admissionNo)
-        ->where('role', 'Student')
+        ->whereRaw('LOWER(role) = ?', ['student'])
         ->where('school_id', $auth->school_id)
+        ->activeStudent()
         ->with(['level', 'department']);
 
     // ✅ Restrict teachers to only their assigned class students
@@ -157,6 +165,11 @@ public function findByAdmissionNo($admissionNo)
         $sessionId ? (int) $sessionId : null,
         $termId ? (int) $termId : null
     );
+    $excludedSubjects = $this->subjectService->excludedSubjectsForStudent(
+        $student,
+        $sessionId ? (int) $sessionId : null,
+        $termId ? (int) $termId : null
+    );
 
         $termModel = Term::query()
             ->where('school_id', $schoolId)
@@ -200,18 +213,62 @@ public function findByAdmissionNo($admissionNo)
             );
         }
 
+        $cbtAccess = app(\App\Services\CbtAccessService::class);
+        $fullCbtPackage = $cbtAccess->hasFullCbtPackage($schoolId);
+        $activeEditionTier = $cbtAccess->activeEditionTier($schoolId);
+        $cbtObjectiveScores = $fullCbtPackage
+            ? $cbtAccess->studentObjectiveScoresForBatch(
+                $schoolId,
+                $student,
+                $student->level_id ? (int) $student->level_id : null,
+                (string) $activeTermName,
+                (string) $currentSessionName,
+                $subjects
+            )
+            : [];
+        $sectionId = $student->section_id ?: ($student->level?->section_id ?? null);
+        $gradingScale = $cbtAccess->resolveGradingScale($schoolId, $sectionId ? (int) $sectionId : null);
+
         $existingPayload = null;
         if ($batch) {
             $existing = $this->repo->getV2StudentResult($batch->id, $student->id);
             if ($existing) {
                 $rows = $this->repo->getV2StudentResultRows($existing->id);
-                $normalizedRows = $rows->map(function ($r) {
+                $normalizedRows = $rows->map(function ($r) use ($fullCbtPackage, $cbtObjectiveScores) {
+                    $sid = (int) $r->subject_id;
+                    $cbtEntry = $fullCbtPackage ? ($cbtObjectiveScores[$sid] ?? null) : null;
+                    $autoCbtObj = ($cbtEntry && ! empty($cbtEntry['has_attempt']) && $cbtEntry['score'] !== null)
+                        ? round((float) $cbtEntry['score'], 2)
+                        : null;
+
+                    $cbtObj = null;
+                    $theory = null;
+                    if ($fullCbtPackage) {
+                        $savedCbtObj = property_exists($r, 'cbt_obj') && $r->cbt_obj !== null ? round((float) $r->cbt_obj, 2) : null;
+                        $savedTheory = property_exists($r, 'theory') && $r->theory !== null ? round((float) $r->theory, 2) : null;
+                        $cbtObj = $autoCbtObj !== null ? $autoCbtObj : $savedCbtObj;
+                        if ($savedTheory !== null) {
+                            $theory = $savedTheory;
+                        } elseif (! is_null($r->exam) && $cbtObj !== null && (float) $r->exam >= $cbtObj) {
+                            $theory = round((float) $r->exam - $cbtObj, 2);
+                        } elseif (! is_null($r->exam) && $cbtObj === null) {
+                            $theory = round((float) $r->exam, 2);
+                        }
+                    }
+
+                    $examScore = is_null($r->exam) ? null : round((float) $r->exam, 2);
+                    if ($fullCbtPackage && ($cbtObj !== null || $theory !== null)) {
+                        $examScore = round((float) ($cbtObj ?? 0) + (float) ($theory ?? 0), 2);
+                    }
+
                     return [
-                        'subject_id' => (int) $r->subject_id,
+                        'subject_id' => $sid,
                         'ca' => $r->ca_raw ? json_decode($r->ca_raw, true) : [],
                         'ca_total' => isset($r->ca_total) ? (float) $r->ca_total : null,
-                        'exam' => is_null($r->exam) ? null : (int) $r->exam,
-                        'total' => is_null($r->total) ? null : (int) $r->total,
+                        'cbt_obj' => $cbtObj,
+                        'theory' => $theory,
+                        'exam' => $examScore,
+                        'total' => is_null($r->total) ? null : round((float) $r->total, 2),
                         'grade' => $r->grade,
                         'remark' => $r->remark,
                         'subject_position' => $r->subject_position ?? null,
@@ -237,14 +294,19 @@ public function findByAdmissionNo($admissionNo)
         }
 
         return response()->json([
-            'student'    => $student,
-            'term'       => $activeTermName,
-            'session'    => $currentSessionName,
-            'subjects'   => $subjects,
-            'attendance' => $attendanceData,
-            'batch_id'   => $batch?->id,
-            'existing'   => $existingPayload,
-            'warnings'   => [],
+            'student'              => $student,
+            'term'                 => $activeTermName,
+            'session'              => $currentSessionName,
+            'subjects'             => $subjects,
+            'excluded_subjects'    => $excludedSubjects,
+            'attendance'           => $attendanceData,
+            'batch_id'             => $batch?->id,
+            'existing'             => $existingPayload,
+            'full_cbt_package'     => $fullCbtPackage,
+            'active_edition_tier'  => $activeEditionTier,
+            'cbt_objective_scores' => (object) $cbtObjectiveScores,
+            'grading_scale'        => $gradingScale,
+            'warnings'             => [],
         ]);
     }
 
@@ -405,8 +467,27 @@ public function upsert(UpsertStudentResultRequest $request, int $batch, int $stu
         return response()->json(['message' => 'This student does not belong to the selected result batch class.'], 403);
     }
 
+    if (! User::isActiveStudentRecord($studentRow)) {
+        $hasExistingBatchResult = DB::table('student_results_v2')
+            ->where('batch_id', $batch)
+            ->where('user_id', $student)
+            ->exists();
+        if (! $hasExistingBatchResult) {
+            return response()->json([
+                'message' => 'Cannot enter results for an inactive, withdrawn, or graduated student.',
+            ], 403);
+        }
+    }
+
     $role = strtolower((string) ($authUser->role ?? ''));
-    if (in_array($role, ['teacher', 'class_teacher', 'subject_teacher'], true)) {
+
+    if ($role === 'subject_teacher') {
+        return response()->json([
+            'message' => 'Subject teachers are not authorized to enter term results. Term result entry is handled exclusively by the assigned Class Teacher.',
+        ], 403);
+    }
+
+    if (in_array($role, ['teacher', 'class_teacher'], true)) {
         $assigned = TeacherEnrollment::query()
             ->where(function ($q) use ($batchRow) {
                 $q->whereIn('school_id', [(int) $batchRow->school_id, 0])->orWhereNull('school_id');
@@ -424,7 +505,7 @@ public function upsert(UpsertStudentResultRequest $request, int $batch, int $stu
             ->exists();
 
         if (! $assigned) {
-            return response()->json(['message' => 'You can only enter or upload results for students in your assigned class.'], 403);
+            return response()->json(['message' => 'You can only enter results for students in your assigned class as an enrolled Class Teacher.'], 403);
         }
     } elseif (! in_array($role, ['admin', 'principal', 'super admin', 'super-admin', 'superadmin', 'proprietor', 'owner'], true)) {
         return response()->json(['message' => 'Only authorized school staff can save results.'], 403);
@@ -436,13 +517,6 @@ public function upsert(UpsertStudentResultRequest $request, int $batch, int $stu
         (string) $batchRow->session,
         (string) $batchRow->term
     );
-
-    if (! $billingStatus['allowed']) {
-        return response()->json([
-            'message' => $billingStatus['message'],
-            'billing' => $billingStatus,
-        ], 402);
-    }
 
     $columnPolicy = $this->resultColumnPolicy(
         (int) $batchRow->school_id,
@@ -585,28 +659,140 @@ public function upsert(UpsertStudentResultRequest $request, int $batch, int $stu
 
         $studentUser = User::with(['level.section', 'department'])->find((int) $student);
 
-        $allowedSubjectIds = $this->subjectService
-            ->subjectsForStudent($studentUser ?? (int) $student, $sessionId ? (int) $sessionId : null, $termId ? (int) $termId : null)
+        $allowedSubjects = $this->subjectService
+            ->subjectsForStudent($studentUser ?? (int) $student, $sessionId ? (int) $sessionId : null, $termId ? (int) $termId : null);
+
+        $allowedSubjectIds = $allowedSubjects
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $cbtAccess = app(\App\Services\CbtAccessService::class);
+        $schoolId = (int) $batchRow->school_id;
+        $fullCbtPackage = $cbtAccess->hasFullCbtPackage($schoolId);
+        $cbtObjectiveScores = ($fullCbtPackage && $studentUser)
+            ? $cbtAccess->studentObjectiveScoresForBatch(
+                $schoolId,
+                $studentUser,
+                (int) $batchRow->class_id,
+                (string) $batchRow->term,
+                (string) $batchRow->session,
+                $allowedSubjects
+            )
+            : [];
+        $sectionId = $studentUser?->section_id ?: ($studentUser?->level?->section_id ?? null);
+        $gradingScale = $cbtAccess->resolveGradingScale($schoolId, $sectionId ? (int) $sectionId : null);
+        $hasCbtObjColumn = Schema::hasColumn('subject_results_v2', 'cbt_obj');
+        $hasTheoryColumn = Schema::hasColumn('subject_results_v2', 'theory');
+
+        $excludedSubjectIds = $this->subjectService
+            ->excludedSubjectsForStudent($studentUser ?? (int) $student, $sessionId ? (int) $sessionId : null, $termId ? (int) $termId : null)
             ->pluck('id')
             ->map(fn ($id) => (int) $id)
             ->all();
 
         foreach ($request->input('results') as $row) {
-            if (! in_array((int) $row['subject_id'], $allowedSubjectIds, true)) {
-                abort(422, 'This student does not offer one of the selected subjects. Check the student subject offering setup before saving results.');
-            }
+            $subjId = (int) $row['subject_id'];
             $existing = DB::table('subject_results_v2')
                 ->where('student_result_id', $srId)
-                ->where('subject_id', $row['subject_id'])
+                ->where('subject_id', $subjId)
                 ->first();
 
+            $caArray = is_array($row['ca'] ?? null)
+                ? $row['ca']
+                : (is_string($row['ca'] ?? null) ? (json_decode($row['ca'], true) ?: []) : []);
             $caRaw = is_array($row['ca'] ?? null)
                 ? json_encode($row['ca'])
                 : ($row['ca'] ?? null);
 
-            $carry = $row['carry_over'] ?? null;
+            $caTotal = 0.0;
+            $hasCaEntries = false;
+            if (is_array($caArray)) {
+                foreach ($caArray as $caVal) {
+                    if ($caVal !== null && $caVal !== '' && is_numeric($caVal)) {
+                        $caTotal += (float) $caVal;
+                        $hasCaEntries = true;
+                    }
+                }
+            }
+            $caTotal = round($caTotal, 2);
 
+            $isAbsent = !empty($row['is_absent']) || !empty($row['absent']) || (isset($row['exam']) && (string)$row['exam'] === 'ABS');
+
+            $cbtObj = null;
+            $theory = null;
+            $exam = null;
+
+            if ($fullCbtPackage) {
+                $cbtEntry = $cbtObjectiveScores[$subjId] ?? null;
+                $autoCbt = ($cbtEntry && ! empty($cbtEntry['has_attempt']) && $cbtEntry['score'] !== null)
+                    ? round((float) $cbtEntry['score'], 2)
+                    : null;
+
+                // Official CBT score pulled from exam attempt is strictly locked and cannot be edited/overridden
+                if ($autoCbt !== null) {
+                    $cbtObj = $autoCbt;
+                } elseif (isset($row['cbt_obj']) && $row['cbt_obj'] !== null && $row['cbt_obj'] !== '' && is_numeric($row['cbt_obj'])) {
+                    $cbtObj = round((float) $row['cbt_obj'], 2);
+                }
+
+                if (isset($row['theory']) && $row['theory'] !== null && $row['theory'] !== '' && is_numeric($row['theory'])) {
+                    $theory = round((float) $row['theory'], 2);
+                }
+
+                if (!$isAbsent && ($cbtObj !== null || $theory !== null)) {
+                    $exam = round((float) ($cbtObj ?? 0) + (float) ($theory ?? 0), 2);
+                }
+            } else {
+                if (!$isAbsent && isset($row['exam']) && $row['exam'] !== null && $row['exam'] !== '' && is_numeric($row['exam'])) {
+                    $exam = round((float) $row['exam'], 2);
+                }
+            }
+
+            $carry = $row['carry_over'] ?? null;
             $carryEnabled = (is_array($carry) && !empty($carry['enabled'])) ? 1 : 0;
+
+            $isCompletelyUnentered = ! $isAbsent
+                && ! $hasCaEntries
+                && $cbtObj === null
+                && $theory === null
+                && $exam === null
+                && ! $carryEnabled;
+
+            // Skip subjects with no entered scores (e.g. student not offering an elective)
+            // and clean up any previously saved empty row for that subject.
+            if ($isCompletelyUnentered) {
+                if ($existing) {
+                    DB::table('assessment_scores_v2')
+                        ->where('subject_result_id', $existing->id)
+                        ->delete();
+                    DB::table('subject_results_v2')
+                        ->where('id', $existing->id)
+                        ->delete();
+                }
+                continue;
+            }
+
+            if (! in_array($subjId, $allowedSubjectIds, true)) {
+                abort(422, 'This student does not offer one of the selected subjects. Check the student subject offering setup before saving results.');
+            }
+
+            $total = null;
+            $grade = $row['grade'] ?? null;
+            $remark = $row['remark'] ?? null;
+
+            if ($isAbsent) {
+                $exam = null;
+                $grade = 'ABS';
+                $remark = 'Absent';
+                $total = $hasCaEntries ? $caTotal : null;
+            } elseif ($hasCaEntries || $exam !== null) {
+                $total = round($caTotal + (float) ($exam ?? 0), 2);
+                $resolvedGrade = $cbtAccess->gradeForScore($total, $gradingScale);
+                $grade = $resolvedGrade['grade'] ?: $grade;
+                $remark = $resolvedGrade['remark'] ?: $remark;
+            }
+
             $cumulativeTotal = ($carryEnabled && isset($carry['cumulative_total']))
                 ? (float) $carry['cumulative_total']
                 : null;
@@ -618,13 +804,14 @@ public function upsert(UpsertStudentResultRequest $request, int $batch, int $stu
 
             $payload = [
                 'student_result_id' => $srId,
-                'subject_id' => $row['subject_id'],
+                'subject_id' => $subjId,
 
                 'ca_raw' => $caRaw,
-                'exam' => $row['exam'] ?? null,
-                'total' => $row['total'] ?? null,
-                'grade' => $row['grade'] ?? null,
-                'remark' => $row['remark'] ?? null,
+                'ca_total' => $caTotal,
+                'exam' => $exam,
+                'total' => $total,
+                'grade' => $grade,
+                'remark' => $remark,
 
                 'comment' => $row['comment'] ?? null,
                 'signature' => $row['signature'] ?? null,
@@ -637,6 +824,13 @@ public function upsert(UpsertStudentResultRequest $request, int $batch, int $stu
                 'updated_at' => now(),
             ];
 
+            if ($hasCbtObjColumn) {
+                $payload['cbt_obj'] = $cbtObj;
+            }
+            if ($hasTheoryColumn) {
+                $payload['theory'] = $theory;
+            }
+
             if (!$existing) {
                 $payload['created_at'] = now();
                 $subjectResultId = DB::table('subject_results_v2')->insertGetId($payload);
@@ -646,22 +840,36 @@ public function upsert(UpsertStudentResultRequest $request, int $batch, int $stu
                 $subjectResultId = $existing->id;
             }
 
-            if (!empty($row['ca']) && is_array($row['ca'])) {
-                DB::table('assessment_scores_v2')
-                    ->where('subject_result_id', $subjectResultId)
-                    ->delete();
+            DB::table('assessment_scores_v2')
+                ->where('subject_result_id', $subjectResultId)
+                ->delete();
 
+            if (!empty($row['ca']) && is_array($row['ca'])) {
                 foreach ($row['ca'] as $k => $v) {
+                    if ($v === null || $v === '' || !is_numeric($v)) {
+                        continue;
+                    }
                     $key = is_numeric($k) ? "ca{$k}" : (string) $k;
 
                     DB::table('assessment_scores_v2')->insert([
                         'subject_result_id' => $subjectResultId,
                         'component_key' => $key,
-                        'score' => (float) ($v ?? 0),
+                        'score' => (float) $v,
                         'created_at' => now(),
                         'updated_at' => now(),
                     ]);
                 }
+            }
+        }
+
+        if (! empty($excludedSubjectIds)) {
+            $excludedRows = DB::table('subject_results_v2')
+                ->where('student_result_id', $srId)
+                ->whereIn('subject_id', $excludedSubjectIds)
+                ->pluck('id');
+            if ($excludedRows->isNotEmpty()) {
+                DB::table('assessment_scores_v2')->whereIn('subject_result_id', $excludedRows)->delete();
+                DB::table('subject_results_v2')->whereIn('id', $excludedRows)->delete();
             }
         }
     });
@@ -865,8 +1073,8 @@ public function upsert(UpsertStudentResultRequest $request, int $batch, int $stu
   public function showInBatch(int $batch, int $student): JsonResponse
   {
     $authUser = \Illuminate\Support\Facades\Auth::user();
+    $batchRow = DB::table('result_batches')->where('id', $batch)->first();
     if ($authUser && $authUser->isPrincipal()) {
-      $batchRow = DB::table('result_batches')->where('id', $batch)->first();
       if ($batchRow) {
         $assigned = $authUser->getPrincipalAssignedSectionIds();
         if (!empty($assigned)) {
@@ -875,6 +1083,21 @@ public function upsert(UpsertStudentResultRequest $request, int $batch, int $stu
             return response()->json(['message' => 'You are not assigned to view results for this section.'], 403);
           }
         }
+      }
+    }
+
+    $isPlatformSupport = $authUser && in_array(User::normalizeRole((string) $authUser->role), ['super_admin', 'platform_staff'], true);
+    if ($batchRow && ! $isPlatformSupport) {
+      $billingClearance = $this->schoolBillingService->studentAcademicClearanceStatus((int) $batchRow->school_id, $student);
+      if (! ($billingClearance['allowed'] ?? false)) {
+        $totalFeeRequired = (float) ($billingClearance['total_fee_required'] ?? 1000);
+        $explanatoryNote = $billingClearance['explanatory_note'] ?? ('SchoolProfit platform fee of ₦' . number_format($totalFeeRequired, 2) . ' is unpaid.');
+        return response()->json([
+          'status' => 'platform_fee_required',
+          'message' => "Student result is locked. {$explanatoryNote} Please settle the platform fee to review or print this result.",
+          'reason' => 'student_outstanding_billing_required',
+          'billing_clearance' => $billingClearance,
+        ], 402);
       }
     }
 
@@ -937,12 +1160,11 @@ public function reportCard(GetReportCardRequest $request): JsonResponse
                 ], 403);
             }
 
-            // Platform fee clearance check (Pay-As-You-Go per-student fee enforcement)
-            // Exempt school staff, proprietors, admins, and principals when previewing/verifying results
-            $isStaffOrAdmin = in_array(User::normalizeRole($viewer->role), ['proprietor', 'principal', 'operator', 'teacher', 'super_admin', 'platform_staff'], true)
-                || $viewer->isProprietor() || $viewer->isPrincipal();
+            // Platform fee clearance check (Pay-As-You-Go per-student fee enforcement).
+            // Schools, proprietors, principals, teachers, parents, and students must all clear the platform fee to preview/view/print official report cards.
+            $isPlatformSupport = in_array(User::normalizeRole($viewer->role), ['super_admin', 'platform_staff'], true);
 
-            if (! $isStaffOrAdmin) {
+            if (! $isPlatformSupport) {
                 $billingClearance = $this->schoolBillingService->studentAcademicClearanceStatus(
                     (int) $request->school_id,
                     (int) $request->student_id

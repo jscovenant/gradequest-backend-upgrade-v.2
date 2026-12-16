@@ -4,7 +4,9 @@ namespace App\Http\Controllers\Backend;
 
 use App\Http\Controllers\Controller;
 use App\Models\AcademicSession;
+use App\Models\StudentResultV2;
 use App\Models\Term;
+use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -66,15 +68,25 @@ class TeacherDashboardController extends Controller
 
             ->count();
 
-        // Result batches created by this teacher
+        // Result batches created by this teacher or for their assigned classes
         $batchesTotal = DB::table('result_batches')
             ->where('school_id', $schoolId)
-            ->where('created_by', $teacherId)
+            ->where(function ($q) use ($teacherId, $assignedClassIds) {
+                $q->where('created_by', $teacherId);
+                if (!empty($assignedClassIds)) {
+                    $q->orWhereIn('class_id', $assignedClassIds);
+                }
+            })
             ->count();
 
         $batchesSubmitted = DB::table('result_batches')
             ->where('school_id', $schoolId)
-            ->where('created_by', $teacherId)
+            ->where(function ($q) use ($teacherId, $assignedClassIds) {
+                $q->where('created_by', $teacherId);
+                if (!empty($assignedClassIds)) {
+                    $q->orWhereIn('class_id', $assignedClassIds);
+                }
+            })
             ->whereIn('status', ['computed', 'approved', 'published'])
             ->count();
 
@@ -82,6 +94,49 @@ class TeacherDashboardController extends Controller
         $completion = $batchesTotal > 0
             ? round(($batchesSubmitted / $batchesTotal) * 100) . '%'
             : '0%';
+
+        $cbtQuestionsCount = 0;
+        if (Schema::hasTable('cbt_questions') && Schema::hasTable('cbt_exams')) {
+            $cbtQuestionsCount = DB::table('cbt_questions as q')
+                ->join('cbt_exams as e', 'e.id', '=', 'q.exam_id')
+                ->where(function ($q) use ($teacherId) {
+                    $q->where('e.created_by', $teacherId);
+                    if (Schema::hasColumn('cbt_exams', 'teacher_id')) {
+                        $q->orWhere('e.teacher_id', $teacherId);
+                    }
+                })
+                ->count();
+        }
+
+        $cbtExamsCount = 0;
+        if (Schema::hasTable('cbt_exams')) {
+            $cbtExamsCount = DB::table('cbt_exams')
+                ->where('school_id', $schoolId)
+                ->where(function ($q) use ($teacherId) {
+                    $q->where('created_by', $teacherId);
+                    if (Schema::hasColumn('cbt_exams', 'teacher_id')) {
+                        $q->orWhere('teacher_id', $teacherId);
+                    }
+                })
+                ->count();
+        }
+
+        $lessonNotesCount = 0;
+        if (Schema::hasTable('lesson_notes')) {
+            $lessonNotesCount = DB::table('lesson_notes')
+                ->where('school_id', $schoolId)
+                ->where(function ($q) use ($teacherId) {
+                    if (Schema::hasColumn('lesson_notes', 'created_by')) {
+                        $q->where('created_by', $teacherId);
+                    }
+                    if (Schema::hasColumn('lesson_notes', 'teacher_id')) {
+                        $q->orWhere('teacher_id', $teacherId);
+                    }
+                })
+                ->count();
+        }
+
+        $isPureSubjectTeacher = ($user->role === 'subject_teacher') || ($assignedClasses === 0 && $subjects > 0);
 
         $deptAttentionService = app(\App\Services\Students\DepartmentAttentionService::class);
         $deptAttention = $deptAttentionService->getStudentsNeedingAttention((int) $schoolId, (int) $teacherId, 10);
@@ -91,6 +146,10 @@ class TeacherDashboardController extends Controller
             'classes'  => $assignedClasses,
             'subjects' => $subjects,
             'results_uploaded' => $completion,
+            'cbt_questions' => $cbtQuestionsCount,
+            'cbt_exams' => $cbtExamsCount,
+            'lesson_notes' => $lessonNotesCount,
+            'is_subject_teacher' => $isPureSubjectTeacher,
             'department_attention_count' => (int) $deptAttention['total_count'],
             'department_attention_summary' => $deptAttention,
         ]);
@@ -169,6 +228,68 @@ class TeacherDashboardController extends Controller
     } 
 
     /**
+     * GET /api/teacher/assigned-subjects
+     * Returns list of subjects assigned to this teacher.
+     */
+    public function assignedSubjectsList(Request $request = null)
+    {
+        $user = ($request ? $request->user() : null) ?? auth()->user();
+        $teacherId = (int) $user->id;
+        $schoolId = (int) $user->school_id;
+
+        $assignedSubjects = DB::table('teacher_subjects as ts')
+            ->join('subjects as s', 's.id', '=', 'ts.subject_id')
+            ->leftJoin('student_classes as c', 'c.id', '=', 'ts.class_id')
+            ->where('ts.teacher_id', $teacherId)
+            ->where('s.school_id', $schoolId)
+            ->select([
+                's.id as subject_id',
+                's.name as subject_name',
+                'c.id as class_id',
+                'c.name as class_name'
+            ])
+            ->get();
+
+        if ($assignedSubjects->isEmpty()) {
+            $assignedClassIds = $this->assignedClassIds($teacherId, $schoolId);
+            if (! empty($assignedClassIds)) {
+                $sectionIds = DB::table('student_classes')
+                    ->where('school_id', $schoolId)
+                    ->whereIn('id', $assignedClassIds)
+                    ->pluck('section_id')
+                    ->filter()
+                    ->all();
+
+                $assignedSubjects = DB::table('subjects as s')
+                    ->leftJoin('student_classes as c', 'c.id', '=', 's.class_id')
+                    ->where('s.school_id', $schoolId)
+                    ->whereNull('s.archived_at')
+                    ->where(function ($q) use ($assignedClassIds, $sectionIds) {
+                        $q->whereIn('s.class_id', $assignedClassIds);
+                        if (! empty($sectionIds)) {
+                            $q->orWhere(function ($sq) use ($sectionIds) {
+                                $sq->whereNull('s.class_id')
+                                    ->whereIn('s.section_id', $sectionIds);
+                            });
+                        }
+                    })
+                    ->select([
+                        's.id as subject_id',
+                        's.name as subject_name',
+                        'c.id as class_id',
+                        'c.name as class_name'
+                    ])
+                    ->get();
+            }
+        }
+
+        return response()->json([
+            'data' => $assignedSubjects,
+            'count' => $assignedSubjects->count(),
+        ]);
+    }
+
+    /**
      * GET /api/teacher/action-center
      * Practical work summary for the teacher dashboard.
      */
@@ -180,9 +301,92 @@ class TeacherDashboardController extends Controller
         $today = Carbon::today()->toDateString();
         $assignedClassIds = $this->assignedClassIds($teacherId, $schoolId);
 
+        $assignedSubjects = DB::table('teacher_subjects as ts')
+            ->join('subjects as s', 's.id', '=', 'ts.subject_id')
+            ->leftJoin('student_classes as c', 'c.id', '=', 'ts.class_id')
+            ->where('ts.teacher_id', $teacherId)
+            ->select([
+                's.id as subject_id',
+                's.name as subject_name',
+                'c.id as class_id',
+                'c.name as class_name'
+            ])
+            ->get();
+
+        $cbtQuestionsCount = 0;
+        if (Schema::hasTable('cbt_questions') && Schema::hasTable('cbt_exams')) {
+            $cbtQuestionsCount = DB::table('cbt_questions as q')
+                ->join('cbt_exams as e', 'e.id', '=', 'q.exam_id')
+                ->where(function ($q) use ($teacherId) {
+                    $q->where('e.created_by', $teacherId);
+                    if (Schema::hasColumn('cbt_exams', 'teacher_id')) {
+                        $q->orWhere('e.teacher_id', $teacherId);
+                    }
+                })
+                ->count();
+        }
+
+        $cbtExamsCount = 0;
+        if (Schema::hasTable('cbt_exams')) {
+            $cbtExamsCount = DB::table('cbt_exams')
+                ->where('school_id', $schoolId)
+                ->where(function ($q) use ($teacherId) {
+                    $q->where('created_by', $teacherId);
+                    if (Schema::hasColumn('cbt_exams', 'teacher_id')) {
+                        $q->orWhere('teacher_id', $teacherId);
+                    }
+                })
+                ->count();
+        }
+
+        $lessonNotesCount = 0;
+        if (Schema::hasTable('lesson_notes')) {
+            $lessonNotesCount = DB::table('lesson_notes')
+                ->where('school_id', $schoolId)
+                ->where(function ($q) use ($teacherId) {
+                    if (Schema::hasColumn('lesson_notes', 'created_by')) {
+                        $q->where('created_by', $teacherId);
+                    }
+                    if (Schema::hasColumn('lesson_notes', 'teacher_id')) {
+                        $q->orWhere('teacher_id', $teacherId);
+                    }
+                })
+                ->count();
+        }
+
         if (empty($assignedClassIds)) {
+            $assignedSubjectCount = $assignedSubjects->count();
+            $roleNorm = strtolower((string) ($user->role ?? ''));
+            $isSubjectTeacher = ($roleNorm === 'subject_teacher') || $assignedSubjectCount > 0;
+
             return response()->json([
-                'actions' => [[
+                'is_subject_teacher' => true,
+                'is_class_teacher' => false,
+                'role_type' => 'subject_teacher',
+                'assigned_subjects' => $assignedSubjects,
+                'cbt_stats' => [
+                    'active_exams' => $cbtExamsCount,
+                    'total_questions' => $cbtQuestionsCount,
+                ],
+                'lesson_notes_stats' => [
+                    'prepared_count' => $lessonNotesCount,
+                ],
+                'actions' => $isSubjectTeacher ? [
+                    [
+                        'priority' => 'high',
+                        'label' => 'Subject Specialist Workspace',
+                        'description' => "You are assigned to teach {$assignedSubjectCount} subject(s). Create CBT examination questions and AI lesson notes.",
+                        'route' => '/cbt/exams',
+                        'icon' => 'pc-display-horizontal',
+                    ],
+                    [
+                        'priority' => 'medium',
+                        'label' => 'AI Lesson Planning',
+                        'description' => 'Prepare curriculum-aligned lesson notes and schemes of work.',
+                        'route' => '/settings/ai-lesson-plans',
+                        'icon' => 'journal-richtext',
+                    ]
+                ] : [[
                     'priority' => 'high',
                     'label' => 'No class assigned',
                     'description' => 'Ask the school admin to assign you to a class before using teacher tools.',
@@ -317,12 +521,19 @@ class TeacherDashboardController extends Controller
 
         $resultCounts = $batches->isEmpty()
             ? collect()
-            : DB::table('student_results_v2')
-                ->whereIn('batch_id', $batches->pluck('id')->all())
-                ->select('batch_id', DB::raw('COUNT(*) as entered_count'))
-                ->groupBy('batch_id')
-                ->get()
-                ->keyBy('batch_id');
+            : (function () use ($batches) {
+                $q = DB::table('student_results_v2 as sr')
+                    ->join('users as u', 'u.id', '=', 'sr.user_id')
+                    ->whereIn('sr.batch_id', $batches->pluck('id')->all());
+                User::applyActiveStudentFilter($q, 'u');
+                StudentResultV2::applyTeacherEnteredFilter($q, 'sr');
+
+                return $q
+                    ->select('sr.batch_id', DB::raw('COUNT(DISTINCT sr.user_id) as entered_count'))
+                    ->groupBy('sr.batch_id')
+                    ->get()
+                    ->keyBy('batch_id');
+            })();
 
         $pendingBatches = $batches->filter(fn ($batch) => ! in_array($batch->status, ['computed', 'approved', 'published'], true))
             ->map(function ($batch) use ($studentsByClass, $resultCounts) {
@@ -388,6 +599,17 @@ class TeacherDashboardController extends Controller
         }
 
         return response()->json([
+            'is_class_teacher' => true,
+            'is_subject_teacher' => $assignedSubjects->isNotEmpty(),
+            'role_type' => 'class_teacher',
+            'assigned_subjects' => $assignedSubjects,
+            'cbt_stats' => [
+                'active_exams' => $cbtExamsCount,
+                'total_questions' => $cbtQuestionsCount,
+            ],
+            'lesson_notes_stats' => [
+                'prepared_count' => $lessonNotesCount,
+            ],
             'actions' => $actions,
             'attendance' => [
                 'date' => $today,

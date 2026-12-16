@@ -712,7 +712,6 @@ public function updateStudentResult(Request $request, $studentId, $session, $cla
 
         public function showStudentResult(Request $request, $id)
         {
-            // PUBLIC ACCESS â€” get student directly
             $auth = $request->user();
             $user = User::with('level', 'section')
                 ->whereKey($id)
@@ -720,18 +719,37 @@ public function updateStudentResult(Request $request, $studentId, $session, $cla
                 ->whereRaw('LOWER(role) = ?', ['student'])
                 ->firstOrFail();
 
-            // Restrict access if student has unpaid fees
-        try {
-            $this->restrictIfUnpaid($user);
-        } catch (HttpException $e) {
-            return response()->json([
-                'status'  => 'restricted',
-                'message' => $e->getMessage()
-            ], $e->getStatusCode());
-        }
-
             $classId = $request->query('class_id');
-            $term    = $request->query('term');
+            $term    = (string) $request->query('term', '');
+            $session = (string) $request->query('session', '');
+
+            // Obey school fee access policy for school staff, parents, and students
+            $feeAccess = app(\App\Services\SchoolFeeAccessPolicyService::class)->assertResultAccess(
+                $auth,
+                (int) $user->school_id,
+                (int) $user->id,
+                $session,
+                $term
+            );
+            if ($feeAccess) {
+                return response()->json([
+                    'status'  => 'restricted',
+                    'message' => $feeAccess['message'],
+                    'fee_access' => $feeAccess,
+                ], 403);
+            }
+
+            $isPlatformSupport = in_array(User::normalizeRole((string) $auth->role), ['super_admin', 'platform_staff'], true);
+            if (! $isPlatformSupport) {
+                $billingClearance = app(SchoolBillingService::class)->studentAcademicClearanceStatus((int) $user->school_id, (int) $user->id);
+                if (! ($billingClearance['allowed'] ?? true)) {
+                    return response()->json([
+                        'status' => 'platform_fee_required',
+                        'message' => $billingClearance['explanatory_note'] ?? 'Platform fee clearance is required before viewing results.',
+                        'billing_clearance' => $billingClearance,
+                    ], 402);
+                }
+            }
 
             // Get full class info
             $class = StudentClass::find($classId);
@@ -739,8 +757,6 @@ public function updateStudentResult(Request $request, $studentId, $session, $cla
             $classSize = User::where('level_id', $classId)
                 ->where('school_id', $user->school_id)
                 ->count();
-            
-                $session = $request->query('session');
                 
 
         $average = Average::where('user_id', $user->id)
@@ -1449,6 +1465,37 @@ private function findLegacyColumnPolicyViolation(array $rows, array $policy): ?s
         }
         $resolvedClassId = $average?->class_id ? (int) $average->class_id : $classId;
         $resolvedClassName = $average?->class?->name ?? ($classes->firstWhere('id', $resolvedClassId)?->name ?? $student->level?->name);
+        $feePolicy = app(\App\Services\SchoolFeeAccessPolicyService::class);
+        $blockedBySchoolFee = $feePolicy->assertResultAccess(
+            $auth,
+            (int) $auth->school_id,
+            (int) $student->id,
+            (string) $currentSession,
+            (string) $currentTerm
+        );
+        $feeAccess = $blockedBySchoolFee ?? ['allowed' => true, 'gatekeeper_active' => false, 'message' => null];
+        $isPlatformSupport = in_array(User::normalizeRole((string) $auth->role), ['super_admin', 'platform_staff'], true);
+        $billingClearance = $isPlatformSupport
+            ? ['allowed' => true]
+            : app(SchoolBillingService::class)->studentAcademicClearanceStatus((int) $auth->school_id, (int) $student->id);
+        $platformLocked = ! ($billingClearance['allowed'] ?? false);
+        $schoolFeeRestricted = $blockedBySchoolFee !== null;
+        $isRestricted = $schoolFeeRestricted || $platformLocked;
+
+        if ($isRestricted) {
+            if ($platformLocked && ! $schoolFeeRestricted) {
+                $feeAccess = [
+                    'allowed' => false,
+                    'message' => $billingClearance['explanatory_note'] ?? 'SchoolProfit platform fee clearance is required before previewing or printing this student result.',
+                ];
+            }
+            if ($average) {
+                $average->total_average = null;
+                $average->total_grade = null;
+                $average->position = null;
+            }
+            $existingResults = collect();
+        }
 
         return response()->json([
             'student' => $student,
@@ -1463,11 +1510,15 @@ private function findLegacyColumnPolicyViolation(array $rows, array $policy): ?s
             'class_name' => $resolvedClassName,
             'average' => $average,
             'results' => $existingResults,
-            'affective_ratings' => $affectiveRatings,
-            'psychomotor_ratings' => $psychomotorRatings,
+            'affective_ratings' => $isRestricted ? [] : $affectiveRatings,
+            'psychomotor_ratings' => $isRestricted ? [] : $psychomotorRatings,
             'score_type' => $score_type,
             'school_info' => $school_info,
             'result_template' => $templateSetting,
+            'fee_access' => $feeAccess,
+            'billing_clearance' => $billingClearance,
+            'restriction_reason' => $schoolFeeRestricted ? 'school_fee' : ($platformLocked ? 'platform_fee' : null),
+            'fee_restricted' => $isRestricted,
             'permanent_access' => true,
         ]);
     }

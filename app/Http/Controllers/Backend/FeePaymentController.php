@@ -3,7 +3,7 @@
 namespace App\Http\Controllers\Backend;
 
 use App\Http\Controllers\Controller;
-use App\Models\{FeeType, StudentFee, Payment, PaymentReceipt, User, Section, StudentClass, AcademicSession, Term, SchoolSetting};
+use App\Models\{FeeType, StudentFee, Payment, PaymentReceipt, User, Section, StudentClass, AcademicSession, Term, SchoolSetting, OfflinePaymentProof};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -625,6 +625,8 @@ class FeePaymentController extends Controller
             'reference' => 'nullable|string|max:100',
             'payer_name' => 'nullable|string|max:150',
             'payer_phone' => 'nullable|string|max:30',
+            'payment_date' => 'nullable|string|max:50',
+            'remarks' => 'nullable|string|max:500',
         ]);
 
         $studentFee = StudentFee::where('school_id', $schoolId)
@@ -660,8 +662,45 @@ class FeePaymentController extends Controller
             ? trim($request->reference)
             : 'SP-PAY-' . strtoupper(Str::random(10));
 
+        // Prevent duplicate payment submissions
+        if ($request->filled('reference') && trim($request->reference) !== '') {
+            $existingPayment = Payment::where('school_id', $schoolId)
+                ->where('reference', $ref)
+                ->first();
+            if ($existingPayment) {
+                return response()->json([
+                    'message' => "Duplicate payment prevented: Reference '{$ref}' has already been recorded in this school.",
+                ], 422);
+            }
+        }
+
+        // Enforce School Fee Installment Policy
+        $termFees = StudentFee::where('school_id', $schoolId)
+            ->where('student_id', $studentFee->student_id)
+            ->where('session_id', $studentFee->session_id)
+            ->where('term_id', $studentFee->term_id)
+            ->get();
+
+        $termGross = (float) $termFees->sum(fn($f) => (float) ($f->gross_amount ?: $f->total_amount));
+        $termDiscount = (float) $termFees->where('discount_status', 'approved')->sum('discount_amount');
+        $termNet = max(0, $termGross - $termDiscount);
+        $termPaid = (float) $termFees->sum('amount_paid');
+        $termBalance = (float) $termFees->sum('balance');
+
+        $violation = $this->feeAccessPolicyService->assertInstallmentPaymentAllowed(
+            (int) $schoolId,
+            $termNet,
+            $termPaid,
+            $termBalance,
+            (float) $payAmount
+        );
+        if ($violation) {
+            return response()->json($violation, 422);
+        }
+
         $receiptNo = $this->generateReceiptNumber($schoolId);
         $qrToken = $this->generateQrToken();
+        $payDate = $request->filled('payment_date') ? \Carbon\Carbon::parse($request->payment_date) : now();
 
         // 1. Create Payment record
         $payment = Payment::create([
@@ -677,6 +716,7 @@ class FeePaymentController extends Controller
             'received_by'    => $user->id,
             'payer_name'     => $request->payer_name,
             'payer_phone'    => $request->payer_phone,
+            'created_at'     => $payDate,
         ]);
 
         // 2. Update StudentFee totals (Double-entry: ONLY actual cash received increments amount_paid)
@@ -694,7 +734,10 @@ class FeePaymentController extends Controller
         ]);
 
         // 3. Auto-create approved PaymentReceipt log
-        $receiptNotes = 'Official SchoolProfit offline receipt (' . strtoupper($request->payment_method) . ') ' . $receiptNo;
+        $receiptNotes = $request->filled('remarks') && trim($request->remarks) !== ''
+            ? (trim($request->remarks) . ' | Official SchoolProfit offline receipt (' . strtoupper($request->payment_method) . ') ' . $receiptNo)
+            : ('Official SchoolProfit offline receipt (' . strtoupper($request->payment_method) . ') ' . $receiptNo);
+
         PaymentReceipt::create([
             'student_id'     => $studentFee->student_id,
             'school_id'      => $schoolId,
@@ -702,7 +745,17 @@ class FeePaymentController extends Controller
             'payment_method' => $request->payment_method,
             'status'         => 'approved',
             'notes'          => $receiptNotes,
+            'created_at'     => $payDate,
         ]);
+
+        $updatedTotalPaid = $termPaid + $payAmount;
+        $updatedBalance = max(0, $termBalance - $payAmount);
+        $updatedInstallmentPlan = $this->feeAccessPolicyService->calculateInstallmentPlan(
+            (int) $schoolId,
+            $termNet,
+            $updatedTotalPaid,
+            $updatedBalance
+        );
 
         $school = SchoolSetting::find($schoolId);
 
@@ -745,6 +798,7 @@ class FeePaymentController extends Controller
             'balance' => $newBalance,
             'amount_paid' => $newPaid,
             'status' => $newStatus,
+            'installment_plan' => $updatedInstallmentPlan,
         ]);
     }
 
@@ -763,6 +817,8 @@ class FeePaymentController extends Controller
             'reference'      => 'nullable|string|max:100',
             'payer_name'     => 'nullable|string|max:255',
             'payer_phone'    => 'nullable|string|max:50',
+            'payment_date'   => 'nullable|string|max:50',
+            'remarks'        => 'nullable|string|max:500',
             'items'          => 'nullable|array',
             'items.*.student_fee_id' => 'required_with:items|exists:student_fees,id',
             'items.*.amount'         => 'required_with:items|numeric|min:0.01',
@@ -796,6 +852,47 @@ class FeePaymentController extends Controller
                 'message' => 'Payment amount exceeds student total outstanding balance of ₦' . number_format($totalOutstanding, 2),
                 'total_outstanding' => $totalOutstanding,
             ], 422);
+        }
+
+        $groupRef = $request->filled('reference') && trim($request->reference) !== ''
+            ? trim($request->reference)
+            : 'SP-BULK-' . strtoupper(Str::random(10));
+
+        // Prevent duplicate payment submissions
+        if ($request->filled('reference') && trim($request->reference) !== '') {
+            $existingPayment = Payment::where('school_id', $schoolId)
+                ->where('reference', $groupRef)
+                ->first();
+            if ($existingPayment) {
+                return response()->json([
+                    'message' => "Duplicate payment prevented: Reference '{$groupRef}' has already been recorded in this school.",
+                ], 422);
+            }
+        }
+
+        // Enforce School Fee Installment Policy on Bulk Payment
+        $firstUnpaid = $unpaidFees->first();
+        $termFees = StudentFee::where('school_id', $schoolId)
+            ->where('student_id', $student->id)
+            ->where('session_id', $firstUnpaid->session_id)
+            ->where('term_id', $firstUnpaid->term_id)
+            ->get();
+
+        $termGross = (float) $termFees->sum(fn($f) => (float) ($f->gross_amount ?: $f->total_amount));
+        $termDiscount = (float) $termFees->where('discount_status', 'approved')->sum('discount_amount');
+        $termNet = max(0, $termGross - $termDiscount);
+        $termPaid = (float) $termFees->sum('amount_paid');
+        $termBalance = (float) $termFees->sum('balance');
+
+        $violation = $this->feeAccessPolicyService->assertInstallmentPaymentAllowed(
+            (int) $schoolId,
+            $termNet,
+            $termPaid,
+            $termBalance,
+            (float) $totalPayAmount
+        );
+        if ($violation) {
+            return response()->json($violation, 422);
         }
 
         if (!empty($request->items) && is_array($request->items)) {
@@ -856,6 +953,7 @@ class FeePaymentController extends Controller
         $groupRef = $request->filled('reference') && trim($request->reference) !== ''
             ? trim($request->reference)
             : 'SP-BULK-' . strtoupper(Str::random(10));
+        $payDate = $request->filled('payment_date') ? \Carbon\Carbon::parse($request->payment_date) : now();
 
         $paymentsCreated = [];
         $receiptBreakdown = [];
@@ -865,7 +963,7 @@ class FeePaymentController extends Controller
         $totalRealized = 0.0;
 
         DB::transaction(function () use (
-            $allocations, $schoolId, $user, $request, $receiptNo, $primaryQrToken, $groupRef,
+            $allocations, $schoolId, $user, $request, $receiptNo, $primaryQrToken, $groupRef, $payDate,
             &$paymentsCreated, &$receiptBreakdown, &$totalGross, &$totalDiscount, &$totalNet, &$totalRealized
         ) {
             $isFirst = true;
@@ -898,6 +996,7 @@ class FeePaymentController extends Controller
                     'received_by'    => $user->id,
                     'payer_name'     => $request->payer_name,
                     'payer_phone'    => $request->payer_phone,
+                    'created_at'     => $payDate,
                 ]);
 
                 // 2. Update StudentFee
@@ -915,13 +1014,18 @@ class FeePaymentController extends Controller
                 ]);
 
                 // 3. PaymentReceipt
+                $bulkNotes = $request->filled('remarks') && trim($request->remarks) !== ''
+                    ? (trim($request->remarks) . ' | Consolidated SchoolProfit receipt (' . strtoupper($request->payment_method) . ') ' . $receiptNo)
+                    : ('Consolidated SchoolProfit receipt (' . strtoupper($request->payment_method) . ') ' . $receiptNo);
+
                 PaymentReceipt::create([
                     'student_id'     => $sf->student_id,
                     'school_id'      => $schoolId,
                     'payment_id'     => $payment->id,
                     'payment_method' => $request->payment_method,
                     'status'         => 'approved',
-                    'notes'          => 'Consolidated SchoolProfit receipt (' . strtoupper($request->payment_method) . ') ' . $receiptNo,
+                    'notes'          => $bulkNotes,
+                    'created_at'     => $payDate,
                 ]);
 
                 $feeName = $sf->feeType->name ?? "Fee #{$sf->fee_type_id}";
@@ -948,6 +1052,13 @@ class FeePaymentController extends Controller
             ->where('student_id', $student->id)
             ->sum('balance');
 
+        $updatedBulkInstallment = $this->feeAccessPolicyService->calculateInstallmentPlan(
+            (int) $schoolId,
+            $termNet,
+            $termPaid + $totalRealized,
+            max(0, $termBalance - $totalRealized)
+        );
+
         $school = SchoolSetting::find($schoolId);
         $origin = $request->header('origin') 
             ?: ($request->header('referer') ? rtrim(parse_url($request->header('referer'), PHP_URL_SCHEME) . '://' . parse_url($request->header('referer'), PHP_URL_HOST), '/') : null) 
@@ -958,6 +1069,7 @@ class FeePaymentController extends Controller
 
         return response()->json([
             'message' => 'Consolidated payment of ₦' . number_format($totalRealized, 2) . ' successfully recorded for ' . count($receiptBreakdown) . ' fee item(s).',
+            'installment_plan' => $updatedBulkInstallment,
             'receipt' => [
                 'receipt_number'   => $receiptNo,
                 'qr_code_token'    => $primaryQrToken,
@@ -1388,8 +1500,16 @@ class FeePaymentController extends Controller
             'email' => 'nullable|email',
         ]);
 
-        $schoolId = Auth::user()->school_id;
-        $studentFee = StudentFee::where('school_id', $schoolId)->findOrFail($request->student_fee_id);
+        $user = $request->user() ?: Auth::user();
+        $studentFee = StudentFee::findOrFail($request->student_fee_id);
+        $schoolId = $studentFee->school_id ?: ($user?->school_id);
+        $school = \App\Models\SchoolSetting::find($schoolId);
+        if ($school && ! ($school->online_payment_enabled ?? true)) {
+            return response()->json([
+                'message' => 'Online fee payment is currently disabled for this school. Please contact the school administration or pay via direct bank transfer.',
+                'online_payment_enabled' => false,
+            ], 403);
+        }
 
         if ($request->amount > $studentFee->balance) {
             return response()->json([
@@ -1398,7 +1518,7 @@ class FeePaymentController extends Controller
             ], 422);
         }
 
-        $payerEmail = $request->email ?: Auth::user()->email;
+        $payerEmail = $request->email ?: ($user?->email ?: 'parent@gradequest.local');
 
         $origin = $request->input('callback_url')
             ?: $request->header('origin')
@@ -1412,7 +1532,7 @@ class FeePaymentController extends Controller
                 $studentFee,
                 (int) $request->amount,
                 $payerEmail,
-                Auth::id(),
+                $user?->id,
                 $callbackUrl
             );
         } catch (\RuntimeException $e) {
@@ -1455,5 +1575,216 @@ class FeePaymentController extends Controller
         $this->feePaymentService->handleWebhook($request->json()->all());
 
         return response()->json(['status' => 'ok']);
+    }
+
+    /**
+     * List all offline bank transfer submissions for Bursar verification.
+     */
+    public function listOfflinePaymentProofs(Request $request)
+    {
+        $user = $request->user() ?: Auth::user();
+        if (!$user) {
+            return response()->json(['message' => 'Unauthorized'], 401);
+        }
+
+        $schoolId = (int) $user->school_id;
+        $status = $request->query('status', 'all');
+
+        $query = OfflinePaymentProof::with([
+            'student:id,firstname,surname,reg_no,level_id',
+            'student.level:id,name',
+            'parent:id,firstname,surname,phone,email',
+            'verifier:id,firstname,surname',
+        ])
+        ->where('school_id', $schoolId);
+
+        if ($status !== 'all' && in_array($status, ['pending', 'approved', 'rejected'], true)) {
+            $query->where('status', $status);
+        }
+
+        $proofs = $query->orderByDesc('id')->get()->map(function ($p) {
+            return [
+                'id' => $p->id,
+                'student_id' => $p->student_id,
+                'student_name' => $p->student ? trim($p->student->firstname . ' ' . $p->student->surname) : 'Unknown',
+                'reg_no' => $p->student?->reg_no ?? 'N/A',
+                'class_name' => $p->student?->level?->name ?? 'N/A',
+                'parent_name' => $p->parent ? trim($p->parent->firstname . ' ' . $p->parent->surname) : ($p->payer_name ?? 'Parent'),
+                'parent_phone' => $p->parent?->phone ?? $p->payer_phone,
+                'payer_name' => $p->payer_name,
+                'amount' => (float) $p->amount,
+                'installment_label' => $p->installment_label,
+                'payment_date' => $p->payment_date ? $p->payment_date->format('Y-m-d') : null,
+                'payment_time' => $p->payment_time,
+                'reference' => $p->reference,
+                'bank_name' => $p->bank_name,
+                'account_number' => $p->account_number,
+                'notes' => $p->notes,
+                'proof_image_url' => $p->proof_image ? (str_starts_with($p->proof_image, 'http') ? $p->proof_image : url($p->proof_image)) : null,
+                'status' => $p->status,
+                'rejection_reason' => $p->rejection_reason,
+                'verified_at' => $p->verified_at ? $p->verified_at->toIso8601String() : null,
+                'verifier_name' => $p->verifier ? trim($p->verifier->firstname . ' ' . $p->verifier->surname) : null,
+                'created_at' => $p->created_at ? $p->created_at->toIso8601String() : null,
+            ];
+        });
+
+        return response()->json([
+            'success' => true,
+            'proofs' => $proofs,
+            'pending_count' => OfflinePaymentProof::where('school_id', $schoolId)->where('status', 'pending')->count(),
+        ]);
+    }
+
+    /**
+     * Bursar approves an offline payment submission and posts it to the student fee ledger.
+     */
+    public function approveOfflinePaymentProof(Request $request, $id)
+    {
+        $user = $request->user() ?: Auth::user();
+        if (!$user) {
+            return response()->json(['message' => 'Unauthorized'], 401);
+        }
+
+        $schoolId = (int) $user->school_id;
+        $proof = OfflinePaymentProof::where('id', $id)
+            ->where('school_id', $schoolId)
+            ->firstOrFail();
+
+        if ($proof->status !== 'pending') {
+            return response()->json([
+                'message' => "This payment proof has already been processed (Current status: {$proof->status}).",
+            ], 422);
+        }
+
+        $amountToPay = round((float) $proof->amount, 2);
+        $studentId = (int) $proof->student_id;
+
+        // Perform ledger update and payment generation atomically
+        $payment = DB::transaction(function () use ($proof, $user, $schoolId, $studentId, $amountToPay) {
+            // Find outstanding fees
+            $outstandingFees = StudentFee::where('school_id', $schoolId)
+                ->where('student_id', $studentId)
+                ->where('balance', '>', 0)
+                ->orderBy('created_at', 'asc')
+                ->lockForUpdate()
+                ->get();
+
+            if ($outstandingFees->isEmpty()) {
+                throw new \Exception('Student has no outstanding fees to allocate payment to.');
+            }
+
+            $firstFee = $outstandingFees->first();
+            $receiptNumber = $this->generateReceiptNumber($schoolId);
+            $qrToken = $this->generateQrToken();
+            $reference = $proof->reference ?: ('OFF-' . strtoupper(Str::random(10)));
+
+            // Create official Payment record
+            $paymentRecord = Payment::create([
+                'student_fee_id' => $firstFee->id,
+                'school_id' => $schoolId,
+                'amount' => $amountToPay,
+                'current_paid' => $amountToPay,
+                'arrears_paid' => 0.00,
+                'platform_fee' => 0,
+                'payment_method' => 'Bank Transfer',
+                'status' => 'success',
+                'reference' => $reference,
+                'receipt_number' => $receiptNumber,
+                'qr_code_token' => $qrToken,
+                'payer_name' => $proof->payer_name,
+                'payer_phone' => $proof->payer_phone,
+                'paid_by' => $proof->parent_id,
+                'received_by' => $user->id,
+                'meta' => json_encode([
+                    'source' => 'offline_bank_transfer_proof',
+                    'proof_id' => $proof->id,
+                    'installment_label' => $proof->installment_label,
+                    'verified_by' => $user->id,
+                    'verified_at' => now()->toIso8601String(),
+                ]),
+            ]);
+
+            // Allocate amount across student fees
+            $remaining = $amountToPay;
+            foreach ($outstandingFees as $fee) {
+                if ($remaining <= 0) break;
+
+                $feeBal = (float) $fee->balance;
+                $alloc = min($remaining, $feeBal);
+
+                $fee->amount_paid = (float) $fee->amount_paid + $alloc;
+                $fee->balance = max(0, $feeBal - $alloc);
+                $fee->status = $fee->balance <= 0 ? 'paid' : 'partial';
+                $fee->save();
+
+                $remaining -= $alloc;
+            }
+
+            // Update proof status
+            $proof->update([
+                'status' => 'approved',
+                'verified_by' => $user->id,
+                'verified_at' => now(),
+                'payment_id' => $paymentRecord->id,
+            ]);
+
+            \App\Models\PaymentReceipt::where('offline_proof_id', $proof->id)->update([
+                'status' => 'approved',
+            ]);
+
+            return $paymentRecord;
+        });
+
+        return response()->json([
+            'success' => true,
+            'message' => "Payment of ₦" . number_format($amountToPay, 2) . " has been successfully verified, approved, and posted to the student's ledger.",
+            'payment' => $payment,
+            'proof' => $proof->fresh(),
+        ]);
+    }
+
+    /**
+     * Bursar rejects an offline payment submission with reason.
+     */
+    public function rejectOfflinePaymentProof(Request $request, $id)
+    {
+        $user = $request->user() ?: Auth::user();
+        if (!$user) {
+            return response()->json(['message' => 'Unauthorized'], 401);
+        }
+
+        $validated = $request->validate([
+            'reason' => 'required|string|max:500',
+        ]);
+
+        $schoolId = (int) $user->school_id;
+        $proof = OfflinePaymentProof::where('id', $id)
+            ->where('school_id', $schoolId)
+            ->firstOrFail();
+
+        if ($proof->status !== 'pending') {
+            return response()->json([
+                'message' => "This payment proof has already been processed (Current status: {$proof->status}).",
+            ], 422);
+        }
+
+        $proof->update([
+            'status' => 'rejected',
+            'rejection_reason' => trim($validated['reason']),
+            'verified_by' => $user->id,
+            'verified_at' => now(),
+        ]);
+
+        \App\Models\PaymentReceipt::where('offline_proof_id', $proof->id)->update([
+            'status' => 'rejected',
+            'notes' => trim($validated['reason']),
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Payment proof has been rejected. Student fee balance remains unchanged.',
+            'proof' => $proof->fresh(),
+        ]);
     }
 }

@@ -9,10 +9,13 @@ use App\Models\SchoolBillingAuditLog;
 use App\Models\SchoolBillingPeriod;
 use App\Models\SchoolBillingTemporaryAccess;
 use App\Models\SchoolSetting;
+use App\Models\User;
 use App\Services\SchoolBillingService;
+use App\Services\WalletService;
 use App\Services\WelcomeSchoolCreditService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 class GradequestBillingPolicyController extends Controller
 {
@@ -208,7 +211,88 @@ class GradequestBillingPolicyController extends Controller
             ->limit(25)
             ->get(['id', 'school_name']);
 
-        return response()->json(['schools' => $schools]);
+        return response()->json([
+            'schools' => $schools,
+        ]);
+    }
+
+    public function schoolWalletSummary(Request $request, int $schoolId)
+    {
+        $this->authorizePlatform($request);
+
+        $school = SchoolSetting::findOrFail($schoolId);
+        $wallet = DB::table('wallets')->where('school_id', $schoolId)->first();
+        $owner = User::where('school_id', $schoolId)
+            ->orderByRaw("CASE WHEN id = ? THEN 0 ELSE 1 END", [(int) ($school->user_id ?? 0)])
+            ->orderBy('id')
+            ->first(['id', 'firstname', 'surname', 'email']);
+
+        $transactions = DB::table('wallet_transactions')
+            ->where('school_id', $schoolId)
+            ->orderByDesc('id')
+            ->limit(15)
+            ->get(['id', 'user_id', 'amount', 'type', 'description', 'reference_id', 'created_at']);
+
+        return response()->json([
+            'school_id' => $schoolId,
+            'school_name' => $school->school_name ?: ($school->name ?? "School #{$schoolId}"),
+            'owner_name' => $owner ? trim(($owner->firstname ?? '') . ' ' . ($owner->surname ?? '')) : null,
+            'owner_email' => $owner?->email,
+            'wallet_balance' => (float) ($wallet?->balance ?? 0),
+            'recent_transactions' => $transactions,
+        ]);
+    }
+
+    public function creditSchoolWallet(Request $request, int $schoolId, WalletService $walletService)
+    {
+        $this->authorizePlatform($request);
+
+        $validated = $request->validate([
+            'amount' => 'required|numeric|min:1|max:50000000',
+            'reason' => 'required|string|max:255',
+            'reference' => 'nullable|string|max:120',
+        ]);
+
+        $school = SchoolSetting::findOrFail($schoolId);
+        $ownerUserId = (int) ($school->user_id ?: User::where('school_id', $schoolId)->orderBy('id')->value('id') ?: $request->user()->id);
+        $beforeBalance = (float) (DB::table('wallets')->where('school_id', $schoolId)->value('balance') ?? 0);
+        $amount = round((float) $validated['amount'], 2);
+        $reason = trim((string) $validated['reason']);
+        $reference = trim((string) ($validated['reference'] ?? '')) ?: ('SA_WLT_' . strtoupper(Str::random(10)));
+        $description = "Super-Admin Wallet Load ({$reason})";
+
+        $walletService->creditSchoolWallet(
+            $schoolId,
+            $ownerUserId,
+            $amount,
+            $description,
+            $reference
+        );
+
+        $afterBalance = (float) (DB::table('wallets')->where('school_id', $schoolId)->value('balance') ?? 0);
+
+        SchoolBillingAuditLog::create([
+            'school_id' => $schoolId,
+            'actor_id' => (int) $request->user()->id,
+            'action' => 'superadmin_wallet_credit',
+            'before' => ['wallet_balance' => $beforeBalance],
+            'after' => [
+                'wallet_balance' => $afterBalance,
+                'credited_amount' => $amount,
+                'reference' => $reference,
+                'reason' => $reason,
+            ],
+            'reason' => $reason,
+        ]);
+
+        return response()->json([
+            'message' => '₦' . number_format($amount, 2) . ' loaded into school wallet successfully.',
+            'school_id' => $schoolId,
+            'school_name' => $school->school_name ?: ($school->name ?? "School #{$schoolId}"),
+            'wallet_balance' => $afterBalance,
+            'amount' => $amount,
+            'reference' => $reference,
+        ]);
     }
 
     public function billingPeriods(Request $request)

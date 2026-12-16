@@ -38,7 +38,11 @@ class UpsertStudentResultRequest extends FormRequest
             'results' => ['required','array','min:1'],
             'results.*.subject_id' => ['required','integer'],
             'results.*.ca' => ['nullable'], // array or string (you handle it)
-            'results.*.exam' => ['nullable','numeric'],
+            'results.*.cbt_obj' => ['nullable','numeric','min:0','max:100'],
+            'results.*.theory' => ['nullable','numeric','min:0','max:100'],
+            'results.*.exam' => ['nullable'],
+            'results.*.is_absent' => ['nullable'],
+            'results.*.absent' => ['nullable'],
             'results.*.total' => ['nullable','numeric'],
             'results.*.grade' => ['nullable','string','max:255'],
             'results.*.remark' => ['nullable','string','max:255'],

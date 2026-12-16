@@ -19,6 +19,7 @@ class Payment extends Model
         'arrears_paid' => 'float',
         'platform_fee' => 'float',
         'paystack_response' => 'array',
+        'meta' => 'array',
     ];
   
     public function studentFee()

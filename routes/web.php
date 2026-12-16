@@ -121,3 +121,6 @@ Route::get('/sitemap.xml', function () {
 
     return response($xml, 200, ['Content-Type' => 'application/xml']);
 });
+
+Route::get('/offline-cbt/ping', fn () => response()->json(['status' => 'connected', 'timestamp' => now()->timestamp, 'server' => request()->getHost()]));
+Route::get('/api/offline-cbt/ping', fn () => response()->json(['status' => 'connected', 'timestamp' => now()->timestamp, 'server' => request()->getHost()]));

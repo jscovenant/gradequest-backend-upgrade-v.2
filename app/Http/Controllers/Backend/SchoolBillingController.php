@@ -31,6 +31,12 @@ class SchoolBillingController extends Controller
 
     public function updateSettings(Request $request)
     {
+        abort_unless(
+            $request->user() && $request->user()->isBillingProprietor(),
+            403,
+            'Only the School Proprietor or Admin can modify billing settings.'
+        );
+
         $validated = $request->validate([
             'payment_mode' => 'required|in:online,offline',
         ]);
@@ -52,6 +58,12 @@ class SchoolBillingController extends Controller
 
     public function generateOfflineInvoice(Request $request)
     {
+        abort_unless(
+            $request->user() && $request->user()->isBillingProprietor(),
+            403,
+            'Only the School Proprietor or Admin can generate school billing invoices.'
+        );
+
         $validated = $request->validate([
             'session_id' => 'nullable|exists:academic_sessions,id',
             'term_id' => 'nullable|exists:terms,id',
@@ -77,6 +89,12 @@ class SchoolBillingController extends Controller
 
     public function generateSessionInvoice(Request $request)
     {
+        abort_unless(
+            $request->user() && $request->user()->isBillingProprietor(),
+            403,
+            'Only the School Proprietor or Admin can generate full session billing invoices.'
+        );
+
         $validated = $request->validate([
             'session_id' => 'nullable|exists:academic_sessions,id',
         ]);

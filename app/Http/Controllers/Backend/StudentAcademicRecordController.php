@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Backend;
 use App\Http\Controllers\Controller;
 use App\Models\SchoolSetting;
 use App\Models\User;
+use App\Services\SchoolBillingService;
 use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -92,6 +93,15 @@ class StudentAcademicRecordController extends Controller
         $admin = $this->schoolAdmin($request);
         $this->assertStudentInSchool($student, (int) $admin->school_id);
 
+        $clearance = app(SchoolBillingService::class)->studentAcademicClearanceStatus((int) $admin->school_id, (int) $student->id);
+        if (! ($clearance['allowed'] ?? false)) {
+            return response()->json([
+                'status' => 'platform_fee_required',
+                'message' => "Official Transcript is locked. " . ($clearance['explanatory_note'] ?? 'Platform fee clearance is required before viewing this transcript.'),
+                'billing_clearance' => $clearance,
+            ], 402);
+        }
+
         $term = $this->requestedTerm($request);
         return response()->json($this->transcriptPayload($student, (int) $admin->school_id, $term));
     }
@@ -100,6 +110,16 @@ class StudentAcademicRecordController extends Controller
     {
         $admin = $this->schoolAdmin($request);
         $this->assertStudentInSchool($student, (int) $admin->school_id);
+
+        $clearance = app(SchoolBillingService::class)->studentAcademicClearanceStatus((int) $admin->school_id, (int) $student->id);
+        if (! ($clearance['allowed'] ?? false)) {
+            return response()->json([
+                'status' => 'platform_fee_required',
+                'message' => "Official Transcript download is locked. " . ($clearance['explanatory_note'] ?? 'Platform fee clearance is required before downloading this transcript.'),
+                'billing_clearance' => $clearance,
+            ], 402);
+        }
+
         $term = $this->requestedTerm($request);
         $payload = $this->transcriptPayload($student, (int) $admin->school_id, $term);
 

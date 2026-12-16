@@ -14,12 +14,15 @@ use RuntimeException;
 
 class FeePaymentService
 {
+    private MonnifyService $monnifyService;
+
     public function __construct(
         private PlatformFeeService $platformFeeService,
         private SchoolBillingService $schoolBillingService,
-        private SalesCommissionService $salesCommissionService
-    )
-    {
+        private SalesCommissionService $salesCommissionService,
+        ?MonnifyService $monnifyService = null
+    ) {
+        $this->monnifyService = $monnifyService ?: app(MonnifyService::class);
     }
 
     /**
@@ -35,7 +38,11 @@ class FeePaymentService
         ?int $parentId = null,
         ?string $callbackUrl = null
     ): array {
-        $school = $studentFee->student->school;
+        $school = $studentFee->student?->school ?? \App\Models\SchoolSetting::find($studentFee->school_id);
+        if ($school && ! ($school->online_payment_enabled ?? true)) {
+            throw new RuntimeException('Online fee payment is currently disabled for this school.');
+        }
+
         $bankAccount = SchoolBankAccount::where('school_id', $school->id)
             ->where('is_active', true)
             ->orderBy('sort_order')
@@ -45,12 +52,96 @@ class FeePaymentService
             throw new RuntimeException('This school has not completed bank account setup yet.');
         }
 
+        $policyService = app(SchoolFeeAccessPolicyService::class);
+        $agg = $policyService->studentTermFeeAggregates(
+            (int) $school->id,
+            (int) $studentFee->student_id,
+            $studentFee->session_id ? (int) $studentFee->session_id : null,
+            $studentFee->term_id ? (int) $studentFee->term_id : null
+        );
+        $planBalance = $agg['balance'] > 0 ? $agg['balance'] : (float) $studentFee->balance;
+        $planTotal = $agg['total_amount'] > 0 ? $agg['total_amount'] : (float) $studentFee->total_amount;
+        $planPaid = $agg['amount_paid'];
+        $violation = $policyService->assertInstallmentPaymentAllowed(
+            (int) $school->id,
+            $planTotal,
+            $planPaid,
+            $planBalance,
+            (float) $amountNaira
+        );
+        if ($violation) {
+            throw new RuntimeException($violation['message']);
+        }
+
         $reference = 'gq_' . Str::uuid()->toString();
 
         $platformFeeNaira = $this->platformFeeService->resolveCharge($studentFee, $amountNaira, $reference);
 
         $resolvedCallback = $callbackUrl
             ?: (rtrim((string) (config('app.frontend_url') ?: 'https://schoolprofit.ng'), '/') . '/parent/payments');
+
+        // Prefer Monnify with split subaccount model for school fees if configured
+        $hasMonnify = (bool) config('services.monnify.contract_code');
+        if ($hasMonnify) {
+            if (! $bankAccount->monnify_subaccount_code && $bankAccount->account_number && $bankAccount->bank_code) {
+                try {
+                    $monCode = $this->monnifyService->createOrUpdateSubaccount(
+                        (int) $school->id,
+                        $bankAccount->account_number,
+                        $bankAccount->bank_code,
+                        $bankAccount->account_name,
+                        $school->email ?? null,
+                        100.0
+                    );
+                    $bankAccount->update(['monnify_subaccount_code' => $monCode]);
+                } catch (\Throwable $subErr) {
+                    Log::warning("Could not auto-register Monnify subaccount for school {$school->id}: " . $subErr->getMessage());
+                }
+            }
+
+            try {
+                $studentName = trim(($studentFee->student?->firstname ?? '') . ' ' . ($studentFee->student?->surname ?? '')) ?: 'Student';
+                $schoolName = $school->school_name ?? $school->name ?? 'School';
+
+                $monnifyVirtualAcc = $this->monnifyService->generateVirtualAccount([
+                    'amount' => $amountNaira,
+                    'student_name' => $studentName,
+                    'school_name' => $schoolName,
+                    'student_id' => $studentFee->student_id,
+                    'school_id' => $school->id,
+                    'reference' => $reference,
+                    'email' => $payerEmail,
+                    'callback_url' => $resolvedCallback,
+                    'subaccount_code' => $bankAccount->monnify_subaccount_code,
+                    'split_percentage' => 100.0,
+                ]);
+
+                Payment::create([
+                    'student_fee_id' => $studentFee->id,
+                    'school_id' => $school->id,
+                    'amount' => $amountNaira,
+                    'platform_fee' => $platformFeeNaira,
+                    'payment_method' => 'monnify',
+                    'reference' => $reference,
+                    'status' => 'pending',
+                    'paid_by' => $parentId,
+                    'received_by' => null,
+                ]);
+
+                return [
+                    'authorization_url' => $monnifyVirtualAcc['checkout_url'] ?? null,
+                    'checkout_url' => $monnifyVirtualAcc['checkout_url'] ?? null,
+                    'reference' => $reference,
+                    'virtual_account' => $monnifyVirtualAcc,
+                    'gateway' => 'monnify',
+                ];
+            } catch (\Throwable $monInitErr) {
+                Log::error("Monnify fee payment initialization failed: " . $monInitErr->getMessage());
+                if (! config('services.paystack.secret')) {
+                    throw new RuntimeException("Payment gateway initialization error: " . $monInitErr->getMessage());
+                }
+            }
+        }
 
         $payload = [
             'reference' => $reference,
@@ -94,7 +185,7 @@ class FeePaymentService
     }
 
     /**
-     * Verify a transaction directly with Paystack — used by the frontend
+     * Verify a transaction directly with gateway — used by the frontend
      * callback page as a fallback/confirmation alongside the webhook.
      */
     public function verify(string $reference, ?int $schoolId = null): Payment
@@ -104,6 +195,18 @@ class FeePaymentService
             $query->where('school_id', $schoolId);
         }
         $payment = $query->firstOrFail();
+
+        if ($payment->payment_method === 'monnify') {
+            try {
+                $res = $this->monnifyService->verifyTransaction($reference);
+                $status = $res['is_paid'] ? 'success' : ($res['status'] === 'pending' ? 'pending' : 'failed');
+                $this->applyStatus($payment, $status, $res['raw_response'] ?? []);
+            } catch (\Throwable $e) {
+                Log::warning('Monnify verify query exception: ' . $e->getMessage());
+            }
+
+            return $payment->fresh();
+        }
 
         $response = Http::withToken(config('services.paystack.secret'))
             ->get("https://api.paystack.co/transaction/verify/{$reference}");
@@ -117,6 +220,24 @@ class FeePaymentService
         $this->applyStatus($payment, $status, $response->json('data'));
 
         return $payment->fresh();
+    }
+
+    /**
+     * Handle a Monnify webhook event.
+     */
+    public function handleMonnifyWebhook(array $eventData): void
+    {
+        $reference = $eventData['paymentReference'] ?? null;
+        $payment = Payment::where('reference', $reference)->first();
+
+        if (! $payment) {
+            return;
+        }
+
+        $paymentStatus = strtoupper((string) ($eventData['paymentStatus'] ?? ''));
+        $status = $paymentStatus === 'PAID' ? 'success' : 'failed';
+
+        $this->applyStatus($payment, $status, $eventData);
     }
 
     /**
@@ -156,11 +277,13 @@ class FeePaymentService
         }
 
         if ($paystackStatus === 'success') {
-            $expectedKobo = (int) round(((float) $payment->amount) * 100);
-            $providerKobo = (int) ($rawData['amount'] ?? 0);
+            if ($payment->payment_method === 'paystack') {
+                $expectedKobo = (int) round(((float) $payment->amount) * 100);
+                $providerKobo = (int) ($rawData['amount'] ?? 0);
 
-            if ($providerKobo !== $expectedKobo) {
-                throw new RuntimeException('Paystack payment amount does not match the expected transaction amount.');
+                if ($providerKobo !== $expectedKobo) {
+                    throw new RuntimeException('Paystack payment amount does not match the expected transaction amount.');
+                }
             }
 
             $payment->update(['status' => 'success', 'paystack_response' => $rawData]);

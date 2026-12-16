@@ -1,5 +1,5 @@
 # GradeQuest Student CBT - Auto-Connect Launcher
-# Automatically discovers and launches GradeQuest Student CBT on WiFi / Hotspot / TP-Link LAN
+# Automatically discovers and launches GradeQuest Student CBT on WiFi / Hotspot / LAN / Host PC
 
 $ErrorActionPreference = "SilentlyContinue"
 
@@ -11,16 +11,10 @@ if (-not (Test-Path $configDir)) {
     New-Item -ItemType Directory -Path $configDir -Force | Out-Null
 }
 
-function Test-CbtServer($ip) {
-    if (-not $ip) { return $false }
-    $ip = $ip.Trim()
-    if ($ip -notmatch "^https?://") {
-        $testUrl = "http://${ip}:${port}/api/offline-cbt/ping"
-    } else {
-        $testUrl = "$ip/api/offline-cbt/ping"
-    }
+function Probe-Url($url) {
+    if ([string]::IsNullOrWhiteSpace($url)) { return $false }
     try {
-        $res = Invoke-RestMethod -Uri $testUrl -Method Get -TimeoutSec 1 -ErrorAction Stop
+        $res = Invoke-RestMethod -Uri "$url/api/offline-cbt/ping" -Method Get -TimeoutSec 2 -ErrorAction Stop
         if ($res.status -eq "connected" -or $res.server) {
             return $true
         }
@@ -28,44 +22,71 @@ function Test-CbtServer($ip) {
     return $false
 }
 
-function Open-Browser($targetUrl) {
-    Write-Host "[OK] Connected to GradeQuest CBT Server!" -ForegroundColor Green
-    Write-Host "Opening Exam Runner in browser ($targetUrl)..." -ForegroundColor Cyan
+function Resolve-CbtServerBaseUrl($rawInput) {
+    if ([string]::IsNullOrWhiteSpace($rawInput)) { return $null }
+    $clean = $rawInput.Trim().TrimEnd('/')
+    $clean = $clean -replace "/cbt/student.*$", "" -replace "/cbt/offline-runner.*$", "" -replace "/cbt.*$", ""
 
-    # Try Google Chrome first in app mode if available
+    $candidates = @()
+
+    if ($clean -match "^https?://") {
+        $candidates += $clean
+    } else {
+        if ($clean -match ":\d+$") {
+            $candidates += "http://$clean"
+            $candidates += "https://$clean"
+        } else {
+            # Try offline LAN port 8088 first
+            $candidates += "http://${clean}:${port}"
+            # Try secure cloud domain (HTTPS)
+            $candidates += "https://${clean}"
+            # Try HTTP
+            $candidates += "http://${clean}"
+        }
+    }
+
+    foreach ($base in $candidates) {
+        if (Probe-Url $base) {
+            return $base
+        }
+    }
+
+    return $null
+}
+
+function Open-Browser($targetUrl) {
+    Write-Host ""
+    Write-Host "[OK] Connected to GradeQuest CBT Server!" -ForegroundColor Green
+    Write-Host "Opening GradeQuest Student CBT ($targetUrl)..." -ForegroundColor Cyan
+    Write-Host ""
+
+    # Try Google Chrome in app mode first
     $chromePaths = @(
         "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
         "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
         "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
     )
-    $launched = $false
     foreach ($cp in $chromePaths) {
         if (Test-Path $cp) {
             Start-Process $cp -ArgumentList "--app=$targetUrl"
-            $launched = $true
-            break
+            return
         }
     }
 
     # Try Microsoft Edge in app mode
-    if (-not $launched) {
-        $edgePaths = @(
-            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
-        )
-        foreach ($ep in $edgePaths) {
-            if (Test-Path $ep) {
-                Start-Process $ep -ArgumentList "--app=$targetUrl"
-                $launched = $true
-                break
-            }
+    $edgePaths = @(
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+    )
+    foreach ($ep in $edgePaths) {
+        if (Test-Path $ep) {
+            Start-Process $ep -ArgumentList "--app=$targetUrl"
+            return
         }
     }
 
     # Fallback to system default browser
-    if (-not $launched) {
-        Start-Process $targetUrl
-    }
+    Start-Process $targetUrl
 }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -73,37 +94,50 @@ Write-Host "                  GradeQuest Student CBT                  " -Foregro
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host "Searching for CBT Server on local network (WiFi / Hotspot)..." -ForegroundColor Yellow
 
-$serverIp = $null
+$resolvedBaseUrl = $null
 
-# 1. Check localhost first (if student is on the host server PC)
-if (Test-CbtServer "127.0.0.1") {
-    $serverIp = "localhost"
+# 1. Check if the local host has the Offline Server installed
+$offlineStartScript = Join-Path $env:SystemDrive "GradeQuestOfflineCBT\scripts\Start-GradeQuestOffline.ps1"
+if (-not (Probe-Url "http://127.0.0.1:${port}") -and (Test-Path $offlineStartScript)) {
+    Write-Host "Host server detected on this PC. Starting offline server services..." -ForegroundColor Yellow
+    & powershell.exe -ExecutionPolicy Bypass -File $offlineStartScript
+    Start-Sleep -Seconds 3
 }
 
-# 2. Check previously saved/cached server IP
-if (-not $serverIp -and (Test-Path $configFile)) {
+if (Probe-Url "http://127.0.0.1:${port}") {
+    $resolvedBaseUrl = "http://localhost:${port}"
+}
+
+# 2. Check previously saved / cached server address
+if (-not $resolvedBaseUrl -and (Test-Path $configFile)) {
     $cached = (Get-Content $configFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($cached -and (Test-CbtServer $cached)) {
-        Write-Host "Found previously connected CBT Server: $cached" -ForegroundColor Green
-        $serverIp = $cached
+    if ($cached) {
+        $candidate = Resolve-CbtServerBaseUrl $cached
+        if ($candidate) {
+            Write-Host "Connected to previous CBT Server: $candidate" -ForegroundColor Green
+            $resolvedBaseUrl = $candidate
+        }
     }
 }
 
 # 3. Check Default Gateway (TP-Link Router / Hotspot Host IP)
-if (-not $serverIp) {
+if (-not $resolvedBaseUrl) {
     try {
         $gateways = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -ExpandProperty NextHop -Unique
         foreach ($gw in $gateways) {
-            if ($gw -and (Test-CbtServer $gw)) {
-                $serverIp = $gw
-                break
+            if ($gw) {
+                $candidate = Resolve-CbtServerBaseUrl $gw
+                if ($candidate) {
+                    $resolvedBaseUrl = $candidate
+                    break
+                }
             }
         }
     } catch {}
 }
 
-# 4. Probe local subnet (Fast check of first 30 IPs or adjacent)
-if (-not $serverIp) {
+# 4. Probe local subnet (common router and hotspot IP pools)
+if (-not $resolvedBaseUrl) {
     try {
         $myIps = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" }
         foreach ($myIpObj in $myIps) {
@@ -111,50 +145,54 @@ if (-not $serverIp) {
             $parts = $myIp.Split('.')
             if ($parts.Length -eq 4) {
                 $subnet = "$($parts[0]).$($parts[1]).$($parts[2])"
-                # Test the most common server host IPs in hotspot/router pools: .1, .2, .100, .10, .15, .20
                 $commonHosts = @(1, 2, 100, 10, 15, 20, 50, 101, 102, 105)
                 foreach ($h in $commonHosts) {
                     $probeIp = "$subnet.$h"
-                    if ($probeIp -ne $myIp -and (Test-CbtServer $probeIp)) {
-                        $serverIp = $probeIp
-                        break
+                    if ($probeIp -ne $myIp) {
+                        $candidate = Resolve-CbtServerBaseUrl $probeIp
+                        if ($candidate) {
+                            $resolvedBaseUrl = $candidate
+                            break
+                        }
                     }
                 }
-                if ($serverIp) { break }
+                if ($resolvedBaseUrl) { break }
             }
         }
     } catch {}
 }
 
 # 5. If server was found, save and launch
-if ($serverIp) {
-    Set-Content -Path $configFile -Value $serverIp -Force
-    $fullUrl = "http://${serverIp}:${port}/cbt/student"
+if ($resolvedBaseUrl) {
+    Set-Content -Path $configFile -Value $resolvedBaseUrl -Force
+    $fullUrl = "$resolvedBaseUrl/cbt/student"
     Open-Browser $fullUrl
     Start-Sleep -Seconds 3
     exit 0
 }
 
-# 6. Server not auto-detected: Ask student or teacher to enter IP
+# 6. Server not auto-detected: Ask student or teacher to enter IP or cloud address
 Write-Host ""
 Write-Host "[!] Could not automatically detect CBT Server on this WiFi." -ForegroundColor Yellow
-Write-Host "Please look at the Teacher's screen or whiteboard for the CBT Server IP." -ForegroundColor Cyan
-Write-Host "Example: 192.168.43.15 or 192.168.1.100" -ForegroundColor Gray
+Write-Host "Please look at the Teacher's screen for the CBT Server address." -ForegroundColor Cyan
+Write-Host "Examples:" -ForegroundColor Gray
+Write-Host "  - Local Hotspot: 192.168.43.15 or 192.168.1.100" -ForegroundColor Gray
+Write-Host "  - Online Server: https://gradequestschool.com.ng" -ForegroundColor Gray
 Write-Host ""
 
-$enteredIp = Read-Host "Enter CBT Server IP address"
+$entered = Read-Host "Enter CBT Server address"
 
-if ($enteredIp) {
-    $enteredIp = $enteredIp.Trim().Replace("http://", "").Replace(":8088", "").Replace("/cbt/student", "").Replace("/cbt/offline-runner", "").Trim('/')
-    if (Test-CbtServer $enteredIp) {
-        Set-Content -Path $configFile -Value $enteredIp -Force
-        $fullUrl = "http://${enteredIp}:${port}/cbt/student"
+if ($entered) {
+    $candidate = Resolve-CbtServerBaseUrl $entered
+    if ($candidate) {
+        Set-Content -Path $configFile -Value $candidate -Force
+        $fullUrl = "$candidate/cbt/student"
         Open-Browser $fullUrl
         Start-Sleep -Seconds 3
         exit 0
     } else {
         Write-Host ""
-        Write-Host "[ERROR] Could not connect to $enteredIp on port $port." -ForegroundColor Red
+        Write-Host "[ERROR] Could not connect to $entered." -ForegroundColor Red
         Write-Host "Please ensure this computer is connected to the exact same WiFi / Hotspot as the teacher's server." -ForegroundColor Yellow
         Write-Host ""
         Read-Host "Press Enter to exit..."

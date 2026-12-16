@@ -15,7 +15,8 @@ class AutoFeeInvoiceService
 {
     public function __construct(
         private readonly WhatsAppService $whatsapp,
-        private readonly FeeReminderSchedulePolicy $schedulePolicy
+        private readonly FeeReminderSchedulePolicy $schedulePolicy,
+        private readonly ExpoPushNotificationService $push
     ) {}
 
     public function run(?int $onlySchoolId = null): array
@@ -88,8 +89,9 @@ class AutoFeeInvoiceService
             $sendEmail = (bool) ($settings->fee_reminder_send_email ?? true) && filled($parent->email);
             $sendWhatsApp = (bool) ($settings->fee_reminder_send_whatsapp ?? false)
                 && (bool) ($settings->whatsapp_enabled ?? false);
+            $sendPush = $this->push->hasActiveTokensForUser($parentId);
 
-            if (! $sendEmail && ! $sendWhatsApp) {
+            if (! $sendEmail && ! $sendWhatsApp && ! $sendPush) {
                 $skipped++;
                 continue;
             }
@@ -102,6 +104,7 @@ class AutoFeeInvoiceService
 
             $emailQueued = false;
             $whatsAppSent = false;
+            $pushSent = false;
 
             try {
                 if ($sendEmail) {
@@ -128,13 +131,41 @@ class AutoFeeInvoiceService
                     }
                 }
 
+                if ($sendPush) {
+                    $totalBal = (float) $fees->sum('balance');
+                    $childNames = $fees->pluck('student')
+                        ->filter()
+                        ->map(fn ($s) => trim(($s->surname ?? '') . ' ' . ($s->firstname ?? '')))
+                        ->filter()
+                        ->unique()
+                        ->implode(', ');
+                    $pushRes = $this->push->sendToUserIds(
+                        [$parentId],
+                        'School Fee Payment Reminder',
+                        'Outstanding balance of ₦' . number_format($totalBal, 2) . ($childNames !== '' ? " for {$childNames}" : '') . '. Tap to view invoice or pay.',
+                        [
+                            'type' => 'fee',
+                            'target_tab' => 'fees',
+                            'category' => 'fee_alert',
+                            'sender' => 'Bursary Department',
+                            'action_url' => '/parent/payments',
+                            'notification_id' => $notificationId,
+                            'amount' => $totalBal,
+                        ],
+                        $schoolId,
+                        false
+                    );
+                    $pushSent = (int) ($pushRes['sent'] ?? 0) > 0;
+                }
+
                 $payload['delivery'] = [
                     'email_queued' => $emailQueued,
                     'whatsapp_sent' => $whatsAppSent,
+                    'push_sent' => $pushSent,
                 ];
-                $this->finalizeReminderLog($notificationId, $payload, $emailQueued || $whatsAppSent);
+                $this->finalizeReminderLog($notificationId, $payload, $emailQueued || $whatsAppSent || $pushSent);
 
-                if ($emailQueued || $whatsAppSent) {
+                if ($emailQueued || $whatsAppSent || $pushSent) {
                     $notified++;
                 } else {
                     $skipped++;
@@ -143,6 +174,7 @@ class AutoFeeInvoiceService
                 $payload['delivery'] = [
                     'email_queued' => $emailQueued,
                     'whatsapp_sent' => $whatsAppSent,
+                    'push_sent' => $pushSent,
                     'error' => $e->getMessage(),
                 ];
                 $this->finalizeReminderLog($notificationId, $payload, false);
@@ -217,13 +249,15 @@ class AutoFeeInvoiceService
 
         $sendEmail = filled($parent->email);
         $sendWhatsApp = (bool) ($settings->whatsapp_enabled ?? false) && filled($this->whatsapp->parentPhone($parent));
+        $sendPush = $this->push->hasActiveTokensForUser($parentId);
 
-        if (! $sendEmail && ! $sendWhatsApp) {
+        if (! $sendEmail && ! $sendWhatsApp && ! $sendPush) {
             return [
                 'delivered' => false,
                 'email_queued' => false,
                 'whatsapp_sent' => false,
-                'message' => 'This parent has no available email or WhatsApp contact.',
+                'push_sent' => false,
+                'message' => 'This parent has no available email, WhatsApp, or mobile push contact.',
             ];
         }
 
@@ -240,6 +274,7 @@ class AutoFeeInvoiceService
 
         $emailQueued = false;
         $whatsAppSent = false;
+        $pushSent = false;
 
         try {
             if ($sendEmail) {
@@ -262,20 +297,49 @@ class AutoFeeInvoiceService
                 $whatsAppSent = $this->whatsapp->sendToParent($schoolId, (string) $this->whatsapp->parentPhone($parent), $message);
             }
 
+            if ($sendPush) {
+                $totalBal = (float) $fees->sum('balance');
+                $childNames = $fees->pluck('student')
+                    ->filter()
+                    ->map(fn ($s) => trim(($s->surname ?? '') . ' ' . ($s->firstname ?? '')))
+                    ->filter()
+                    ->unique()
+                    ->implode(', ');
+                $pushRes = $this->push->sendToUserIds(
+                    [$parentId],
+                    'School Fee Payment Reminder',
+                    'Outstanding balance of ₦' . number_format($totalBal, 2) . ($childNames !== '' ? " for {$childNames}" : '') . '. Tap to view invoice or pay.',
+                    [
+                        'type' => 'fee',
+                        'target_tab' => 'fees',
+                        'category' => 'fee_alert',
+                        'sender' => 'Bursary Department',
+                        'action_url' => '/parent/payments',
+                        'notification_id' => $notificationId,
+                        'amount' => $totalBal,
+                    ],
+                    $schoolId,
+                    false
+                );
+                $pushSent = (int) ($pushRes['sent'] ?? 0) > 0;
+            }
+
             $payload['delivery'] = [
                 'email_queued' => $emailQueued,
                 'whatsapp_sent' => $whatsAppSent,
+                'push_sent' => $pushSent,
                 'manual' => true,
             ];
-            $this->finalizeReminderLog($notificationId, $payload, $emailQueued || $whatsAppSent);
+            $this->finalizeReminderLog($notificationId, $payload, $emailQueued || $whatsAppSent || $pushSent);
 
             return [
-                'delivered' => $emailQueued || $whatsAppSent,
+                'delivered' => $emailQueued || $whatsAppSent || $pushSent,
                 'email_queued' => $emailQueued,
                 'whatsapp_sent' => $whatsAppSent,
-                'notification_id' => $emailQueued || $whatsAppSent ? $notificationId : null,
-                'payment_url' => $emailQueued || $whatsAppSent ? $payload['payment_url'] : null,
-                'message' => $emailQueued || $whatsAppSent
+                'push_sent' => $pushSent,
+                'notification_id' => $emailQueued || $whatsAppSent || $pushSent ? $notificationId : null,
+                'payment_url' => $emailQueued || $whatsAppSent || $pushSent ? $payload['payment_url'] : null,
+                'message' => $emailQueued || $whatsAppSent || $pushSent
                     ? 'Reminder sent through the available channel(s).'
                     : 'Reminder could not be delivered through the available channel(s).',
             ];
@@ -283,10 +347,11 @@ class AutoFeeInvoiceService
             $payload['delivery'] = [
                 'email_queued' => $emailQueued,
                 'whatsapp_sent' => $whatsAppSent,
+                'push_sent' => $pushSent,
                 'manual' => true,
                 'error' => $e->getMessage(),
             ];
-            $this->finalizeReminderLog($notificationId, $payload, $emailQueued || $whatsAppSent);
+            $this->finalizeReminderLog($notificationId, $payload, $emailQueued || $whatsAppSent || $pushSent);
 
             Log::error('Manual fee reminder delivery failed', [
                 'school_id' => $schoolId,
@@ -295,9 +360,10 @@ class AutoFeeInvoiceService
             ]);
 
             return [
-                'delivered' => $emailQueued || $whatsAppSent,
+                'delivered' => $emailQueued || $whatsAppSent || $pushSent,
                 'email_queued' => $emailQueued,
                 'whatsapp_sent' => $whatsAppSent,
+                'push_sent' => $pushSent,
                 'notification_id' => $emailQueued || $whatsAppSent ? $notificationId : null,
                 'payment_url' => $emailQueued || $whatsAppSent ? $payload['payment_url'] : null,
                 'message' => $emailQueued || $whatsAppSent

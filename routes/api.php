@@ -4,6 +4,7 @@ use App\Http\Controllers\ActivationController;
 use App\Http\Controllers\Api\AdminAcademicAlertController;
 use App\Http\Controllers\Api\AdminMonitoringController;
 use App\Http\Controllers\Api\AdminResultDeadlineController;
+use App\Http\Controllers\Api\MobilePushTokenController;
 
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\Backend\DepartmentController;
@@ -171,8 +172,11 @@ Route::post('/public/alatpay/webhook', [\App\Http\Controllers\Backend\WemaWebhoo
 Route::post('/paystack/webhook', [\App\Http\Controllers\Backend\PaystackWebhookController::class, 'handle'])->name('paystack.webhook');
 Route::get('/public/clearance/payment-confirmation/{reference}', [StudentClearanceController::class, 'publicPaymentConfirmation']);
 Route::get('/public/cbt/ping', fn () => response()->json(['status' => 'connected', 'timestamp' => now()->timestamp, 'server' => request()->getHost()]));
-Route::get('/public/cbt/access/lookup', [PublicCbtExamController::class, 'lookup']);
+Route::match(['get', 'post'], '/public/cbt/access/lookup', [PublicCbtExamController::class, 'lookup']);
 Route::post('/public/cbt/access/start', [PublicCbtExamController::class, 'start']);
+Route::post('/public/cbt/access/heartbeat', [PublicCbtExamController::class, 'heartbeat']);
+Route::post('/public/cbt/access/logout', [PublicCbtExamController::class, 'logout']);
+Route::post('/public/cbt/students/{studentId}/release-session', [PublicCbtExamController::class, 'releaseStudentSession']);
 Route::post('/public/cbt/attempts/{token}/answers', [PublicCbtExamController::class, 'saveAnswer']);
 Route::post('/public/cbt/attempts/{token}/events', [PublicCbtExamController::class, 'logEvent']);
 Route::post('/public/cbt/attempts/{token}/complete-objective', [PublicCbtExamController::class, 'completeObjective']);
@@ -181,12 +185,15 @@ Route::get('/public/cbt/offline/installer/download', [\App\Http\Controllers\Api\
 Route::get('/public/cbt/offline/student-client/download', [\App\Http\Controllers\Api\CbtExamController::class, 'downloadStudentClient']);
 Route::get('/public/cbt/offline/student-script/download', [\App\Http\Controllers\Api\CbtExamController::class, 'downloadStudentScript']);
 Route::post('/cbt/offline/direct-sync/bundle', [\App\Http\Controllers\Api\CbtOfflineLicenseController::class, 'directExportBundle']);
+Route::post('/cbt/offline/direct-sync/clearances', [\App\Http\Controllers\Api\CbtOfflineLicenseController::class, 'directClearances']);
 Route::post('/cbt/offline/direct-sync/results', [\App\Http\Controllers\Api\CbtOfflineLicenseController::class, 'directSyncResults']);
 Route::prefix('offline-cbt')->group(function () {
     Route::get('/ping', fn () => response()->json(['status' => 'connected', 'timestamp' => now()->timestamp, 'server' => request()->getHost()]));
+    Route::get('/network-check', [OfflineCbtServerController::class, 'networkCheck']);
     Route::get('/status', [OfflineCbtServerController::class, 'status']);
     Route::post('/bundle/import', [OfflineCbtServerController::class, 'importBundle']);
     Route::post('/cloud/pull-bundle', [OfflineCbtServerController::class, 'cloudPullBundle']);
+    Route::post('/cloud/refresh-clearances', [OfflineCbtServerController::class, 'refreshClearances']);
     Route::post('/cloud/push-results', [OfflineCbtServerController::class, 'cloudPushResults']);
     Route::post('/students/lookup', [OfflineCbtServerController::class, 'lookupStudent']);
     Route::post('/exams/{examId}/start', [OfflineCbtServerController::class, 'startExam']);
@@ -194,6 +201,19 @@ Route::prefix('offline-cbt')->group(function () {
     Route::post('/attempts/{uuid}/events', [OfflineCbtServerController::class, 'logEvent']);
     Route::post('/attempts/{uuid}/complete-objective', [OfflineCbtServerController::class, 'completeObjective']);
     Route::post('/attempts/{uuid}/submit', [OfflineCbtServerController::class, 'submitAttempt']);
+    Route::get('/attempts', [OfflineCbtServerController::class, 'listAttempts']);
+    Route::post('/attempts/bulk-reopen', [OfflineCbtServerController::class, 'bulkReopenAttempts']);
+    Route::post('/attempts/{uuid}/reopen', [OfflineCbtServerController::class, 'reopenAttempt']);
+    Route::post('/attempts/{uuid}/reset', [OfflineCbtServerController::class, 'resetAttempt']);
+    Route::get('/attempts/{uuid}/inspect-fault', [OfflineCbtServerController::class, 'inspectFault']);
+    Route::post('/attempts/{uuid}/authorize-recovery', [OfflineCbtServerController::class, 'authorizeTechnicalRecovery']);
+    Route::post('/attempts/{uuid}/authorize-device-transfer', [OfflineCbtServerController::class, 'authorizeDeviceTransfer']);
+    Route::post('/exams/{examId}/students/{studentId}/reset', [OfflineCbtServerController::class, 'resetStudentExam']);
+    Route::post('/students/heartbeat', [OfflineCbtServerController::class, 'heartbeatStudent']);
+    Route::post('/students/logout', [OfflineCbtServerController::class, 'logoutStudent']);
+    Route::post('/students/{studentId}/release-session', [OfflineCbtServerController::class, 'releaseStudentSession']);
+    Route::post('/sessions/release-all', [OfflineCbtServerController::class, 'releaseAllSessions']);
+    Route::get('/sessions/active', [OfflineCbtServerController::class, 'listActiveSessions']);
     Route::get('/results/export', [OfflineCbtServerController::class, 'exportResults']);
 });
 
@@ -252,6 +272,14 @@ Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
     Route::post('/security/otp/verify', [SchoolSecurityController::class, 'verifyOtp']);
     Route::post('/security/sessions/revoke-all', [SchoolSecurityController::class, 'revokeOtherSessions']);
     Route::get('/security/sessions', [SchoolSecurityController::class, 'getActiveSessions']);
+    Route::get('/levels/cbt-settings', [StudentClassController::class, 'cbtSettings']);
+    Route::put('/levels/cbt-settings', [StudentClassController::class, 'updateCbtSettings']);
+    Route::patch('/levels/{id}/cbt-toggle', [StudentClassController::class, 'toggleCbt']);
+    Route::post('/levels/{id}/cbt-toggle', [StudentClassController::class, 'toggleCbt']);
+    Route::get('/classes/cbt-settings', [StudentClassController::class, 'cbtSettings']);
+    Route::put('/classes/cbt-settings', [StudentClassController::class, 'updateCbtSettings']);
+    Route::patch('/classes/{id}/cbt-toggle', [StudentClassController::class, 'toggleCbt']);
+    Route::post('/classes/{id}/cbt-toggle', [StudentClassController::class, 'toggleCbt']);
 });
 
 // Support remains available even when a school has a billing-clearance issue.
@@ -496,6 +524,8 @@ Route::get('/admin/demo-bookings', [PublicDemoBookingController::class, 'index']
     Route::post('/superadmin/billing-temporary-access', [GradequestBillingPolicyController::class, 'grantTemporaryAccess'])->middleware('superadmin.access:billing,owner');
     Route::delete('/superadmin/billing-temporary-access/{temporaryAccess}', [GradequestBillingPolicyController::class, 'revokeTemporaryAccess'])->middleware('superadmin.access:billing,owner');
     Route::get('/superadmin/billing/audit-activity/{schoolId}', [GradequestBillingPolicyController::class, 'auditActivity'])->middleware('superadmin.access:billing,finance,owner');
+    Route::get('/superadmin/schools/{schoolId}/wallet', [GradequestBillingPolicyController::class, 'schoolWalletSummary'])->middleware('superadmin.access:billing,finance,owner');
+    Route::post('/superadmin/schools/{schoolId}/wallet/credit', [GradequestBillingPolicyController::class, 'creditSchoolWallet'])->middleware('superadmin.access:billing,finance,owner');
     Route::post('/superadmin/billing/waive-dormant-terms', [GradequestBillingPolicyController::class, 'waiveDormantTerms'])->middleware('superadmin.access:billing,owner');
     Route::get('/superadmin/domain-orders', [\App\Http\Controllers\Backend\SchoolDomainOrderController::class, 'superAdminIndex'])->middleware('superadmin.access:billing,finance,owner');
     Route::post('/superadmin/domain-orders/{id}/retry-provision', [\App\Http\Controllers\Backend\SchoolDomainOrderController::class, 'retryProvisioning'])->middleware('superadmin.access:billing,owner');
@@ -704,6 +734,7 @@ Route::get('/parent/children/{id}', [ParentController::class, 'getChild']);
 
 Route::get('/attendance', [AttendanceController::class, 'index']);  
 Route::get('/attendance/classes', [AttendanceController::class, 'classes']);
+Route::get('/attendance/weekly', [AttendanceController::class, 'weekly']);
 Route::post('/attendance', [AttendanceController::class, 'store'])
     ->middleware(['teacher.active', 'subscription.feature:attendance_management']);  
 Route::get('/student-report', [AttendanceController::class, 'report']);
@@ -815,10 +846,22 @@ Route::get('/parent-stats', [AdminDashboardController::class, 'parentDetails']);
             ->middleware(['teacher.active', 'subscription.feature:cbt_online']);
         Route::post('/attempts/{attempt}/reset', [CbtExamController::class, 'resetAttempt'])
             ->middleware(['teacher.active', 'subscription.feature:cbt_online']);
+        Route::post('/attempts/{attempt}/reopen', [CbtExamController::class, 'reopenAttempt'])
+            ->middleware(['teacher.active', 'subscription.feature:cbt_online']);
+        Route::post('/exams/{exam}/attempts/bulk-reopen', [CbtExamController::class, 'bulkReopenAttempts'])
+            ->middleware(['teacher.active', 'subscription.feature:cbt_online']);
+        Route::post('/attempts/{attempt}/authorize-device-transfer', [CbtExamController::class, 'authorizeDeviceTransfer'])
+            ->middleware(['teacher.active', 'subscription.feature:cbt_online']);
+        Route::post('/attempts/{attempt}/release-device', [CbtExamController::class, 'authorizeDeviceTransfer'])
+            ->middleware(['teacher.active', 'subscription.feature:cbt_online']);
+        Route::post('/exams/{exam}/release-all-devices', [CbtExamController::class, 'releaseExamSessions'])
+            ->middleware(['teacher.active', 'subscription.feature:cbt_online']);
 
         Route::get('/student/exams', [CbtStudentExamController::class, 'available'])
             ->middleware('subscription.feature:cbt_online');
         Route::post('/student/exams/{exam}/start', [CbtStudentExamController::class, 'start'])
+            ->middleware('subscription.feature:cbt_online');
+        Route::post('/student/attempts/{attempt}/heartbeat', [CbtStudentExamController::class, 'heartbeat'])
             ->middleware('subscription.feature:cbt_online');
         Route::post('/student/attempts/{attempt}/answers', [CbtStudentExamController::class, 'saveAnswer'])
             ->middleware('subscription.feature:cbt_online');
@@ -989,6 +1032,7 @@ Route::prefix('grading-scales')->group(function () {
   Route::get('/result-batches/{batch}/review-summary', [ResultBatchController::class, 'reviewSummary']);
   Route::post('/result-batches/{batch}/approve', [ResultBatchController::class, 'approve']);
   Route::post('/result-batches/{batch}/publish', [ResultBatchController::class, 'publish']);
+  Route::post('/result-batches/{batch}/refresh-clearance', [ResultBatchController::class, 'refreshClearance']);
   Route::post('/result-batches/{batch}/reopen', [ResultBatchController::class, 'reopen']);
       Route::get('/result-batches/{batch}/students', [ResultBatchController::class, 'students']);
 // routes/api.php
@@ -1024,14 +1068,6 @@ Route::get('/students/{student}/carry-over-preview', [StudentResultController::c
     Route::get('/result-batches/{batch}/broadsheet/students/{student}', [BroadsheetV2Controller::class, 'student']);
 
 
-    Route::get('/levels/cbt-settings', [StudentClassController::class, 'cbtSettings']);
-    Route::put('/levels/cbt-settings', [StudentClassController::class, 'updateCbtSettings']);
-    Route::patch('/levels/{id}/cbt-toggle', [StudentClassController::class, 'toggleCbt']);
-    Route::post('/levels/{id}/cbt-toggle', [StudentClassController::class, 'toggleCbt']);
-    Route::get('/classes/cbt-settings', [StudentClassController::class, 'cbtSettings']);
-    Route::put('/classes/cbt-settings', [StudentClassController::class, 'updateCbtSettings']);
-    Route::patch('/classes/{id}/cbt-toggle', [StudentClassController::class, 'toggleCbt']);
-    Route::post('/classes/{id}/cbt-toggle', [StudentClassController::class, 'toggleCbt']);
 
     Route::get('/levels', [StudentClassController::class, 'index']);
     Route::post('/levels', [StudentClassController::class, 'store']);
@@ -1383,6 +1419,11 @@ Route::middleware(['auth:sanctum', 'tenant'])->get('/user', function (Request $r
 });
 
 
+
+Route::middleware(['auth:sanctum', 'tenant'])->group(function () {
+    Route::post('/mobile/push-token', [MobilePushTokenController::class, 'store']);
+    Route::delete('/mobile/push-token', [MobilePushTokenController::class, 'destroy']);
+});
 
 Route::middleware(['auth:sanctum', 'tenant'])->post('/terms/bulk-create', [TermController::class, 'bulkCreate']);
 // Route::post('/paystack/webhook', [OnlineFeePaymentController::class, 'webhook']);

@@ -3,6 +3,8 @@
 namespace App\Services;
 
 use App\Models\CbtAttempt;
+use App\Models\CbtExam;
+use App\Models\ResultBatch;
 use App\Models\User;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -369,24 +371,32 @@ class CbtAccessService
                 return;
             }
 
-            // Ensure academic session and term are resolved
+            // Ensure academic session and term are resolved strictly from the exam first
             $sessionId = $exam->academic_session_id;
             $termId = $exam->term_id;
 
-            if (!$sessionId) {
-                $sessionId = DB::table('academic_sessions')
+            $sessionName = null;
+            if ($sessionId) {
+                $sessionName = $exam->academicSession?->name ?: DB::table('academic_sessions')->where('id', $sessionId)->value('name');
+            }
+            if (!$sessionName) {
+                $sessionName = DB::table('academic_sessions')
                     ->where('school_id', $schoolId)
                     ->whereNull('archived_at')
                     ->where('is_current', 1)
-                    ->value('id') ?: DB::table('academic_sessions')
+                    ->value('name') ?: DB::table('academic_sessions')
                     ->where('school_id', $schoolId)
                     ->whereNull('archived_at')
                     ->orderByDesc('id')
-                    ->value('id');
+                    ->value('name');
             }
 
-            if (!$termId) {
-                $termId = DB::table('terms')
+            $termName = null;
+            if ($termId) {
+                $termName = $exam->term?->name ?: DB::table('terms')->where('id', $termId)->value('name');
+            }
+            if (!$termName) {
+                $termName = DB::table('terms')
                     ->where('school_id', $schoolId)
                     ->whereNull('archived_at')
                     ->where(function ($q) {
@@ -394,15 +404,12 @@ class CbtAccessService
                     })
                     ->orderByRaw('COALESCE(sort_order, 999999) ASC')
                     ->orderBy('id')
-                    ->value('id') ?: DB::table('terms')
+                    ->value('name') ?: DB::table('terms')
                     ->where('school_id', $schoolId)
                     ->whereNull('archived_at')
                     ->orderBy('id')
-                    ->value('id');
+                    ->value('name');
             }
-
-            $sessionName = $exam->academicSession?->name ?: DB::table('academic_sessions')->where('id', $sessionId)->value('name');
-            $termName = $exam->term?->name ?: DB::table('terms')->where('id', $termId)->value('name');
 
             if (!$sessionName || !$termName) {
                 return;
@@ -486,5 +493,67 @@ class CbtAccessService
         } catch (\Throwable $e) {
             \Illuminate\Support\Facades\Log::warning("Failed to auto-save CBT OBJ to student report card: " . $e->getMessage());
         }
+    }
+
+    /**
+     * Build a normalized objective score summary payload for a submitted CBT attempt.
+     *
+     * @return array<string, mixed>
+     */
+    public function buildObjectiveResultPayload(CbtAttempt $attempt): array
+    {
+        $attempt->loadMissing(['exam.subject', 'exam.class', 'exam.questions', 'student', 'answers.question']);
+        $exam = $attempt->exam;
+        $student = $attempt->student;
+        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
+
+        $objectiveQuestions = $exam ? $exam->questions->where('question_type', '!=', 'theory') : collect();
+        $theoryQuestions = $exam ? $exam->questions->where('question_type', 'theory') : collect();
+
+        $objectiveTotalMarks = isset($meta['objective_total_marks']) && (float) $meta['objective_total_marks'] > 0
+            ? (float) $meta['objective_total_marks']
+            : (float) $objectiveQuestions->sum('marks');
+        if ($objectiveTotalMarks <= 0 && (float) ($attempt->total_marks ?? 0) > 0) {
+            $objectiveTotalMarks = (float) $attempt->total_marks;
+        }
+
+        $objectiveScore = isset($meta['objective_score'])
+            ? (float) $meta['objective_score']
+            : ($attempt->score !== null ? (float) $attempt->score : (float) $attempt->answers->filter(fn ($a) => $a->question && $a->question->question_type !== 'theory')->sum('score'));
+
+        $objectiveQuestionsCount = $objectiveQuestions->count();
+        $correctCount = $attempt->answers
+            ->filter(fn ($a) => $a->question && $a->question->question_type !== 'theory' && (float) ($a->score ?? 0) > 0)
+            ->count();
+
+        $hasTheory = $exam && ((bool) $exam->include_theory) && $theoryQuestions->isNotEmpty();
+        $percentage = $objectiveTotalMarks > 0
+            ? round(($objectiveScore / $objectiveTotalMarks) * 100, 1)
+            : 0.0;
+
+        $studentName = $student
+            ? trim(($student->firstname ?? '') . ' ' . ($student->surname ?? ''))
+            : '';
+        if ($studentName === '' && $student) {
+            $studentName = (string) ($student->name ?? '');
+        }
+
+        return [
+            'attempt_id' => $attempt->id,
+            'exam_id' => $exam?->id ?? $attempt->exam_id,
+            'exam_title' => $exam?->title ?? 'CBT Examination',
+            'subject_name' => $exam?->subject?->name ?? null,
+            'class_name' => $exam?->class?->name ?? null,
+            'student_name' => $studentName ?: null,
+            'student_reg_no' => $student?->reg_no ?? null,
+            'objective_score' => round($objectiveScore, 2),
+            'objective_total_marks' => round($objectiveTotalMarks, 2),
+            'percentage' => $percentage,
+            'objective_questions_count' => $objectiveQuestionsCount,
+            'correct_count' => $correctCount,
+            'has_theory' => $hasTheory,
+            'status' => $attempt->status,
+            'submitted_at' => optional($attempt->submitted_at)->toIso8601String(),
+        ];
     }
 }

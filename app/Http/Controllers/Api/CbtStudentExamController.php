@@ -8,13 +8,16 @@ use App\Models\CbtAttempt;
 use App\Models\CbtAttemptEvent;
 use App\Models\CbtExam;
 use App\Models\CbtQuestion;
+use App\Services\Cbt\CbtSessionRecoveryService;
 use App\Services\CbtAccessService;
 use App\Services\SchoolBillingService;
 use App\Services\SchoolFeeAccessPolicyService;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 class CbtStudentExamController extends Controller
 {
@@ -22,6 +25,7 @@ class CbtStudentExamController extends Controller
         private readonly CbtAccessService $access,
         private readonly SchoolFeeAccessPolicyService $feeAccessPolicy,
         private readonly SchoolBillingService $billingService,
+        private readonly CbtSessionRecoveryService $recovery,
     )
     {
     }
@@ -32,31 +36,53 @@ class CbtStudentExamController extends Controller
 
         $student = $request->user();
 
+        // Strict security & class isolation: Student must have an active class assigned
+        if (! $student->level_id) {
+            return response()->json([
+                'exams' => [],
+                'disabled_notice' => 'You are not assigned to an active class. Please contact your school administrator.',
+            ]);
+        }
+
         // If CBT is disabled for this student's class, return empty list
-        if ($student->level_id && $this->billingService->isClassCbtDisabled((int) $student->school_id, (int) $student->level_id)) {
+        if ($this->billingService->isClassCbtDisabled((int) $student->school_id, (int) $student->level_id)) {
             return response()->json([
                 'exams' => [],
                 'disabled_notice' => 'CBT examinations are disabled for your class under the school package configuration.',
             ]);
         }
 
+        // Verify individual student platform fee clearance
+        $billingClearance = $this->billingService->studentAcademicClearanceStatus((int) $student->school_id, (int) $student->id);
+        if (! ($billingClearance['allowed'] ?? false)) {
+            return response()->json([
+                'exams' => [],
+                'disabled_notice' => ($billingClearance['explanatory_note'] ?? 'SchoolProfit platform fee is unpaid.') . ' Please contact school administration to clear the platform fee before taking CBT exams.',
+                'billing_clearance' => $billingClearance,
+            ]);
+        }
+
+        $tz = 'Africa/Lagos';
+        $now = now($tz);
+        $today = $now->toDateString();
+        $currentTime = $now->format('H:i:s');
+        $studentSectionIds = array_values(array_unique(array_filter([
+            (int) ($student->section_id ?? 0),
+            (int) ($student->level?->section_id ?? 0),
+        ])));
+
         $exams = CbtExam::query()
-            ->with(['subject:id,name', 'class:id,name', 'term:id,name', 'academicSession:id,name'])
+            ->with(['subject:id,name', 'class:id,name,section_id', 'term:id,name', 'academicSession:id,name', 'schedules'])
             ->withCount('questions')
             ->where('school_id', $student->school_id)
             ->where('status', 'published')
             ->whereIn('delivery_mode', ['online', 'hybrid'])
-            ->where(function ($query) {
-                $query->whereNull('starts_at')->orWhere('starts_at', '<=', now());
-            })
-            ->where(function ($query) {
-                $query->whereNull('ends_at')->orWhere('ends_at', '>=', now());
-            })
-            ->where(function ($query) use ($student) {
-                $query->whereNull('class_id')->orWhere('class_id', $student->level_id);
-            })
-            ->where(function ($query) use ($student) {
-                $query->whereNull('section_id')->orWhere('section_id', $student->section_id);
+            ->where('class_id', (int) $student->level_id)
+            ->where(function ($query) use ($studentSectionIds) {
+                $query->whereNull('section_id');
+                if ($studentSectionIds !== []) {
+                    $query->orWhereIn('section_id', $studentSectionIds);
+                }
             })
             ->where(function ($query) use ($student) {
                 $query->whereNull('department_id')->orWhere('department_id', $student->department_id);
@@ -64,36 +90,125 @@ class CbtStudentExamController extends Controller
             ->latest('published_at')
             ->get();
 
+        $submittedAttemptsByExam = CbtAttempt::query()
+            ->with(['exam.subject', 'exam.class', 'exam.questions', 'student', 'answers.question'])
+            ->where('student_id', $student->id)
+            ->whereIn('exam_id', $exams->pluck('id')->all() ?: [0])
+            ->whereIn('status', ['submitted', 'auto_submitted', 'completed', 'graded'])
+            ->orderByDesc('id')
+            ->get()
+            ->unique('exam_id')
+            ->keyBy('exam_id');
+
+        $mappedExams = $exams->map(function (CbtExam $exam) use ($student, $tz, $now, $submittedAttemptsByExam) {
+            $schedule = $exam->schedules->first();
+            $isOpen = true;
+            $isUpcoming = false;
+            $isExpired = false;
+
+            if ($schedule) {
+                $rawDate = is_string($schedule->exam_date) ? $schedule->exam_date : optional($schedule->exam_date)->toDateString();
+                $examDate = substr(trim((string) $rawDate), 0, 10);
+                $startsAt = $schedule->starts_at ?: '00:00:00';
+                $endsAt = $schedule->ends_at ?: '23:59:59';
+
+                try {
+                    $startDt = Carbon::parse("{$examDate} {$startsAt}", $tz);
+                    $endDt = Carbon::parse("{$examDate} {$endsAt}", $tz);
+
+                    if ($now->greaterThanOrEqualTo($startDt) && $now->lessThanOrEqualTo($endDt)) {
+                        $isOpen = true;
+                    } elseif ($now->lessThan($startDt)) {
+                        $isOpen = false;
+                        $isUpcoming = true;
+                    } else {
+                        $isOpen = false;
+                        $isExpired = true;
+                    }
+                } catch (\Throwable $e) {
+                    $isOpen = true;
+                }
+            } elseif ($exam->starts_at && $exam->starts_at->isFuture()) {
+                $isOpen = false;
+                $isUpcoming = true;
+            } elseif ($exam->ends_at && $exam->ends_at->isPast()) {
+                $isOpen = false;
+                $isExpired = true;
+            }
+
+            $submittedAttempt = $submittedAttemptsByExam->get($exam->id);
+            $submitted = (bool) $submittedAttempt;
+
+            if (! $submitted && ($isExpired || ! $isOpen)) {
+                $activeAttempt = CbtAttempt::query()
+                    ->where('exam_id', $exam->id)
+                    ->where('student_id', $student->id)
+                    ->where('status', 'in_progress')
+                    ->latest('id')
+                    ->first();
+                if ($this->hasActiveRecoveryWindow($exam, $student, $activeAttempt)) {
+                    $isOpen = true;
+                    $isExpired = false;
+                }
+            }
+
+            $feeAccess = $this->feeAccessPolicy->cbtAccessStatus(
+                (int) $exam->school_id,
+                (int) $student->id,
+                $exam->academic_session_id ? (int) $exam->academic_session_id : null,
+                $exam->term_id ? (int) $exam->term_id : null,
+            );
+
+            $billingClearance = $this->billingService->studentAcademicClearanceStatus(
+                (int) $exam->school_id,
+                (int) $student->id
+            );
+
+            $platformCleared = (bool) ($billingClearance['allowed'] ?? false);
+            $allowed = (bool) $feeAccess['allowed'] && $platformCleared;
+            $message = ! $platformCleared
+                ? ($billingClearance['explanatory_note'] ?? 'SchoolProfit platform fee is unpaid. Contact school administration to clear the platform fee.')
+                : $feeAccess['message'];
+
+            return $exam->toArray() + [
+                'is_open' => $isOpen,
+                'is_upcoming' => $isUpcoming,
+                'is_expired' => $isExpired,
+                'submitted' => $submitted,
+                'objective_result' => $submittedAttempt ? $this->access->buildObjectiveResultPayload($submittedAttempt) : null,
+                'schedule' => $schedule ? [
+                    'exam_date' => substr(is_string($schedule->exam_date) ? $schedule->exam_date : optional($schedule->exam_date)->toDateString(), 0, 10),
+                    'starts_at' => $schedule->starts_at,
+                    'ends_at' => $schedule->ends_at,
+                    'venue' => $schedule->venue,
+                    'timezone' => 'Africa/Lagos',
+                ] : null,
+                'fee_access' => [
+                    'allowed' => $allowed,
+                    'message' => $message,
+                    'required_percent' => $feeAccess['required_percent'],
+                    'summary' => $feeAccess['summary'],
+                    'platform_fee_cleared' => $platformCleared,
+                ],
+            ];
+        })
+        ->sort(function ($a, $b) {
+            if ($a['submitted'] !== $b['submitted']) {
+                return $a['submitted'] ? 1 : -1;
+            }
+            if (!$a['submitted']) {
+                $priorityA = $a['is_open'] ? 0 : (!empty($a['is_upcoming']) ? 1 : 2);
+                $priorityB = $b['is_open'] ? 0 : (!empty($b['is_upcoming']) ? 1 : 2);
+                if ($priorityA !== $priorityB) {
+                    return $priorityA <=> $priorityB;
+                }
+            }
+            return strcmp(strtolower($a['title'] ?? ''), strtolower($b['title'] ?? ''));
+        })
+        ->values();
+
         return response()->json([
-            'exams' => $exams->map(function (CbtExam $exam) use ($student) {
-                $feeAccess = $this->feeAccessPolicy->cbtAccessStatus(
-                    (int) $exam->school_id,
-                    (int) $student->id,
-                    $exam->academic_session_id ? (int) $exam->academic_session_id : null,
-                    $exam->term_id ? (int) $exam->term_id : null,
-                );
-
-                $billingClearance = $this->billingService->studentAcademicClearanceStatus(
-                    (int) $exam->school_id,
-                    (int) $student->id
-                );
-
-                $platformCleared = (bool) ($billingClearance['allowed'] ?? false);
-                $allowed = (bool) $feeAccess['allowed'] && $platformCleared;
-                $message = ! $platformCleared
-                    ? ($billingClearance['explanatory_note'] ?? 'SchoolProfit platform fee is unpaid. Contact school administration to clear the platform fee.')
-                    : $feeAccess['message'];
-
-                return $exam->toArray() + [
-                    'fee_access' => [
-                        'allowed' => $allowed,
-                        'message' => $message,
-                        'required_percent' => $feeAccess['required_percent'],
-                        'summary' => $feeAccess['summary'],
-                        'platform_fee_cleared' => $platformCleared,
-                    ],
-                ];
-            })->values(),
+            'exams' => $mappedExams,
         ]);
     }
 
@@ -102,6 +217,86 @@ class CbtStudentExamController extends Controller
         $this->ensureStudentCanAccess($request, $exam);
 
         $student = $request->user();
+        $activeAttempt = CbtAttempt::where('exam_id', $exam->id)
+            ->where('student_id', $student->id)
+            ->where('status', 'in_progress')
+            ->latest('id')
+            ->first();
+
+        $incomingLockToken = $request->input('session_lock_token') ?: $request->header('X-CBT-Session-Lock');
+
+        if ($activeAttempt) {
+            $meta = is_array($activeAttempt->metadata) ? $activeAttempt->metadata : [];
+            $activeLockToken = $meta['session_lock_token'] ?? null;
+            $deviceTransferAuthorized = !empty($meta['device_transfer_authorized']);
+            $inactiveTakeover = $this->recovery->isDeviceInactiveForTakeover(
+                $meta,
+                $activeAttempt->updated_at ?? $activeAttempt->started_at
+            );
+
+            if ($activeLockToken) {
+                $tokenMatches = $incomingLockToken && hash_equals((string) $activeLockToken, (string) $incomingLockToken);
+                if (! $tokenMatches) {
+                    if ($deviceTransferAuthorized || $inactiveTakeover) {
+                        $newLockToken = Str::random(40);
+                        $meta['session_lock_token'] = $newLockToken;
+                        $meta['device_transfer_authorized'] = false;
+                        $meta['device_transfer_completed_at'] = now()->toIso8601String();
+                        $meta['device_transfer_reason'] = $deviceTransferAuthorized ? 'admin_authorized' : 'auto_inactivity_90s';
+                        $meta['last_device_activity_at'] = now()->toIso8601String();
+                        $activeAttempt->update([
+                            'device_name' => $request->userAgent(),
+                            'ip_address' => $request->ip(),
+                            'metadata' => $meta,
+                        ]);
+
+                        return response()->json([
+                            'message' => 'CBT exam resumed on new computer.',
+                            'attempt' => $this->attemptWithAnswersPayload($activeAttempt->fresh()),
+                            'exam' => $this->studentExamPayload($exam),
+                            'student' => $this->studentPayload($student),
+                        ]);
+                    }
+
+                    return response()->json([
+                        'status' => 'error',
+                        'rejection' => [
+                            'reason' => 'multiple_device_access',
+                            'title' => 'Multiple Device Access Prohibited',
+                            'message' => 'This account already has an active examination session on another computer. Wait 90 seconds if that computer switched off, or ask your invigilator to unlock it.',
+                        ],
+                        'message' => 'This account already has an active examination session on another device. Wait 90 seconds if that computer lost power, or ask an invigilator to unlock your session.',
+                    ], 403);
+                }
+
+                $meta['last_device_activity_at'] = now()->toIso8601String();
+                $activeAttempt->update(['metadata' => $meta]);
+
+                return response()->json([
+                    'message' => 'CBT exam resumed.',
+                    'attempt' => $this->attemptWithAnswersPayload($activeAttempt->fresh()),
+                    'exam' => $this->studentExamPayload($exam),
+                    'student' => $this->studentPayload($student),
+                ]);
+            }
+
+            $newLockToken = Str::random(40);
+            $meta['session_lock_token'] = $newLockToken;
+            $meta['last_device_activity_at'] = now()->toIso8601String();
+            $activeAttempt->update([
+                'device_name' => $request->userAgent(),
+                'ip_address' => $request->ip(),
+                'metadata' => $meta,
+            ]);
+
+            return response()->json([
+                'message' => 'CBT exam resumed.',
+                'attempt' => $this->attemptWithAnswersPayload($activeAttempt->fresh()),
+                'exam' => $this->studentExamPayload($exam),
+                'student' => $this->studentPayload($student),
+            ]);
+        }
+
         $attemptCount = CbtAttempt::where('exam_id', $exam->id)
             ->where('student_id', $student->id)
             ->where('status', '!=', 'cancelled')
@@ -112,6 +307,7 @@ class CbtStudentExamController extends Controller
             ->where('student_id', $student->id)
             ->max('attempt_number')) + 1;
 
+        $lockToken = Str::random(40);
         $objectiveTotalMarks = (float) $exam->questions()->where('question_type', '!=', 'theory')->sum('marks');
         $attempt = CbtAttempt::create([
             'exam_id' => $exam->id,
@@ -125,11 +321,17 @@ class CbtStudentExamController extends Controller
             'total_marks' => $objectiveTotalMarks > 0 ? $objectiveTotalMarks : (float) $exam->questions()->sum('marks'),
             'device_name' => $request->userAgent(),
             'ip_address' => $request->ip(),
+            'metadata' => [
+                'session_lock_token' => $lockToken,
+                'last_device_activity_at' => now()->toIso8601String(),
+                'created_device' => $request->userAgent(),
+                'created_ip' => $request->ip(),
+            ],
         ]);
 
         return response()->json([
             'message' => 'CBT exam started.',
-            'attempt' => $attempt,
+            'attempt' => $this->attemptWithAnswersPayload($attempt),
             'exam' => $this->studentExamPayload($exam),
             'student' => $this->studentPayload($student),
         ], 201);
@@ -140,6 +342,10 @@ class CbtStudentExamController extends Controller
         $this->ensureOwnAttempt($request, $attempt);
         abort_unless($attempt->status === 'in_progress', 422, 'This CBT attempt is no longer active.');
         abort_if($attempt->expires_at && $attempt->expires_at->isPast(), 422, 'This CBT attempt has expired. Please submit.');
+
+        if ($lockResp = $this->enforceAttemptDeviceLock($request, $attempt)) {
+            return $lockResp;
+        }
 
         $data = $request->validate([
             'question_id' => ['required', 'exists:cbt_questions,id'],
@@ -198,6 +404,10 @@ class CbtStudentExamController extends Controller
     {
         $this->ensureOwnAttempt($request, $attempt);
         abort_unless($attempt->status === 'in_progress', 422, 'This CBT attempt is no longer active.');
+
+        if ($lockResp = $this->enforceAttemptDeviceLock($request, $attempt)) {
+            return $lockResp;
+        }
 
         $answersBundle = $request->input('answers_bundle');
 
@@ -260,6 +470,10 @@ class CbtStudentExamController extends Controller
         $this->ensureOwnAttempt($request, $attempt);
         abort_unless($attempt->status === 'in_progress', 422, 'This CBT attempt has already been submitted.');
 
+        if ($lockResp = $this->enforceAttemptDeviceLock($request, $attempt)) {
+            return $lockResp;
+        }
+
         $answersBundle = $request->input('answers_bundle');
 
         $attempt = DB::transaction(function () use ($attempt, $answersBundle) {
@@ -298,6 +512,7 @@ class CbtStudentExamController extends Controller
         return response()->json([
             'message' => 'CBT exam submitted.',
             'attempt' => $attempt,
+            'objective_result' => $this->access->buildObjectiveResultPayload($attempt),
             'show_result' => (bool) $attempt->exam->show_result_after_submit,
         ]);
     }
@@ -344,6 +559,93 @@ class CbtStudentExamController extends Controller
                 ]
             );
         }
+    }
+
+    public function heartbeat(Request $request, CbtAttempt $attempt): JsonResponse
+    {
+        $this->ensureOwnAttempt($request, $attempt);
+        if ($attempt->status !== 'in_progress') {
+            return response()->json(['status' => 'ended', 'attempt_status' => $attempt->status], 409);
+        }
+
+        if ($lockResp = $this->enforceAttemptDeviceLock($request, $attempt)) {
+            return $lockResp;
+        }
+
+        return response()->json(['status' => 'ok', 'last_device_activity_at' => now()->toIso8601String()]);
+    }
+
+    private function attemptWithAnswersPayload(CbtAttempt $attempt): array
+    {
+        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
+        $savedAnswers = CbtAnswer::where('attempt_id', $attempt->id)
+            ->get(['question_id', 'selected_option_ids', 'answer_text'])
+            ->map(fn (CbtAnswer $ans) => [
+                'question_id' => (int) $ans->question_id,
+                'selected_option_ids' => array_map('intval', $ans->selected_option_ids ?? []),
+                'answer_text' => $ans->answer_text,
+            ])
+            ->values()
+            ->all();
+
+        return array_merge($attempt->toArray(), [
+            'session_lock_token' => $meta['session_lock_token'] ?? null,
+            'saved_answers' => $savedAnswers,
+        ]);
+    }
+
+    private function enforceAttemptDeviceLock(Request $request, CbtAttempt $attempt, bool $refreshActivity = true): ?JsonResponse
+    {
+        $incomingLockToken = $request->input('session_lock_token') ?: $request->header('X-CBT-Session-Lock');
+        $meta = is_array($attempt->metadata) ? $attempt->metadata : [];
+        $activeLockToken = $meta['session_lock_token'] ?? null;
+
+        if ($activeLockToken && (! $incomingLockToken || ! hash_equals((string) $activeLockToken, (string) $incomingLockToken))) {
+            return response()->json([
+                'status' => 'error',
+                'rejection' => [
+                    'reason' => 'multiple_device_access',
+                    'title' => 'Active Session Replaced or Locked',
+                    'message' => 'This examination session is active on another computer or was transferred after inactivity.',
+                ],
+                'message' => 'This account already has an active examination session on another device.',
+            ], 403);
+        }
+
+        if ($refreshActivity) {
+            $meta['last_device_activity_at'] = now()->toIso8601String();
+            $attempt->update(['metadata' => $meta]);
+        }
+
+        return null;
+    }
+
+    private function hasActiveRecoveryWindow(CbtExam $exam, \App\Models\User $student, ?CbtAttempt $activeAttempt = null): bool
+    {
+        if ($activeAttempt) {
+            $meta = is_array($activeAttempt->metadata) ? $activeAttempt->metadata : [];
+            if (! empty($meta['reopened_history']) && (! $activeAttempt->expires_at || $activeAttempt->expires_at->isFuture())) {
+                return true;
+            }
+        }
+
+        $latestCancelled = CbtAttempt::query()
+            ->where('exam_id', $exam->id)
+            ->where('student_id', $student->id)
+            ->where('status', 'cancelled')
+            ->latest('id')
+            ->first(['metadata']);
+
+        $freshUntil = $latestCancelled?->metadata['fresh_retake_window_until'] ?? null;
+        if (! empty($freshUntil)) {
+            try {
+                return Carbon::parse($freshUntil)->isFuture();
+            } catch (\Throwable $e) {
+                return false;
+            }
+        }
+
+        return false;
     }
 
     public function logEvent(Request $request, CbtAttempt $attempt): JsonResponse
@@ -394,8 +696,38 @@ class CbtStudentExamController extends Controller
             abort(403, 'CBT examinations are disabled for this exam class.');
         }
 
-        abort_if($exam->starts_at && $exam->starts_at->isFuture(), 422, 'This CBT exam has not started.');
-        abort_if($exam->ends_at && $exam->ends_at->isPast(), 422, 'This CBT exam has ended.');
+        $activeAttempt = CbtAttempt::where('exam_id', $exam->id)
+            ->where('student_id', $student->id)
+            ->where('status', 'in_progress')
+            ->latest('id')
+            ->first();
+        $hasRecoveryWindow = $this->hasActiveRecoveryWindow($exam, $student, $activeAttempt);
+
+        $tz = 'Africa/Lagos';
+        $nowLocal = now($tz);
+        $schedule = $exam->schedules->first();
+        if (! $hasRecoveryWindow) {
+            if ($schedule) {
+                $rawDate = is_string($schedule->exam_date) ? $schedule->exam_date : optional($schedule->exam_date)->toDateString();
+                $examDate = substr(trim((string) $rawDate), 0, 10);
+                $startsAt = $schedule->starts_at ?: '00:00:00';
+                $endsAt = $schedule->ends_at ?: '23:59:59';
+
+                try {
+                    $startDt = Carbon::parse("{$examDate} {$startsAt}", $tz);
+                    $endDt = Carbon::parse("{$examDate} {$endsAt}", $tz);
+
+                    abort_if($nowLocal->lessThan($startDt), 422, 'This CBT exam has not started yet.');
+                    abort_if($nowLocal->greaterThan($endDt), 422, 'This CBT exam has ended.');
+                } catch (\Throwable $e) {
+                    // fall through
+                }
+            } elseif ($exam->starts_at && $exam->starts_at->isFuture()) {
+                abort(422, 'This CBT exam has not started.');
+            } elseif ($exam->ends_at && $exam->ends_at->isPast()) {
+                abort(422, 'This CBT exam has ended.');
+            }
+        }
 
         $feeBlock = $this->feeAccessPolicy->assertCbtAccess(
             (int) $exam->school_id,
@@ -412,12 +744,15 @@ class CbtStudentExamController extends Controller
         );
         abort_if(! ($billingClearance['allowed'] ?? false), 402, 'Access denied. ' . ($billingClearance['explanatory_note'] ?? 'SchoolProfit platform fee is unpaid.') . ' Please contact school administration to clear the platform fee before taking CBT exams.');
 
-        if ($exam->class_id) {
-            abort_unless((int) $exam->class_id === (int) $student->level_id, 403, 'This CBT exam is not assigned to your class.');
-        }
+        // Strict security & class isolation: Verify student belongs to exam's assigned class
+        abort_unless($student->level_id && (int) $exam->class_id === (int) $student->level_id, 403, 'This CBT exam is not assigned to your class.');
 
         if ($exam->section_id) {
-            abort_unless((int) $exam->section_id === (int) $student->section_id, 403, 'This CBT exam is not assigned to your section.');
+            $studentSectionIds = array_values(array_unique(array_filter([
+                (int) ($student->section_id ?? 0),
+                (int) ($student->level?->section_id ?? 0),
+            ])));
+            abort_unless(in_array((int) $exam->section_id, $studentSectionIds, true), 403, 'This CBT exam is not assigned to your section.');
         }
 
         if ($exam->department_id) {
@@ -504,9 +839,10 @@ class CbtStudentExamController extends Controller
 
     private function rawTheorySection(CbtExam $exam): array
     {
+        // Theory questions are NEVER shuffled under any condition. Sequence is strictly preserved.
         $theoryQuestions = $exam->questions
             ->where('question_type', 'theory')
-            ->sortBy('sort_order')
+            ->sortBy(fn ($q) => sprintf('%08d_%08d', (int) ($q->sort_order ?? 0), (int) ($q->id ?? 0)))
             ->values()
             ->map(fn (CbtQuestion $question, int $idx) => [
                 'id' => $question->id,
@@ -516,6 +852,8 @@ class CbtStudentExamController extends Controller
                 'instructions' => $question->instructions,
                 'marks' => (float) $question->marks,
                 'diagram_url' => $question->diagram_url,
+                'sort_order' => (int) $question->sort_order,
+                'sub_questions' => $question->sub_questions,
             ])
             ->all();
 
@@ -533,6 +871,8 @@ class CbtStudentExamController extends Controller
     {
         $student->loadMissing(['level:id,name', 'section:id,name', 'department:id,name']);
 
+        $photoUrl = !empty($student->photo) ? asset('uploads/users/' . $student->photo) : null;
+
         return [
             'id' => $student->id,
             'name' => trim(($student->surname ?? '') . ' ' . ($student->firstname ?? '')),
@@ -540,6 +880,9 @@ class CbtStudentExamController extends Controller
             'class' => $student->level?->name,
             'section' => $student->section?->name,
             'department' => $student->department?->name,
+            'photo' => $student->photo,
+            'image' => $photoUrl,
+            'profile_picture' => $photoUrl,
         ];
     }
 

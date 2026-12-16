@@ -128,7 +128,120 @@ class SubjectService
             }
         }
 
-        return $this->legacySubjectsForDepartment($schoolId, $effectiveDepartmentId, $classId, $effectiveSectionId);
+        $fallbackSubjects = $this->legacySubjectsForDepartment($schoolId, $effectiveDepartmentId, $classId, $effectiveSectionId);
+
+        if ($student->id) {
+            return $this->applyStudentOverrides(
+                $fallbackSubjects,
+                $schoolId,
+                (int) $student->id,
+                $academicSessionId,
+                $termId,
+                $effectiveDepartmentId
+            );
+        }
+
+        return $fallbackSubjects;
+    }
+
+    public function excludedSubjectsForStudent(User|int|string $student, ?int $academicSessionId = null, ?int $termId = null): Collection
+    {
+        if (! Schema::hasTable('student_subject_overrides')) {
+            return collect();
+        }
+
+        $studentModel = $student instanceof User
+            ? $student
+            : User::find((int) $student);
+
+        if (! $studentModel) {
+            return collect();
+        }
+
+        $excludedIds = DB::table('student_subject_overrides')
+            ->where('school_id', (int) $studentModel->school_id)
+            ->where('student_id', (int) $studentModel->id)
+            ->where('action', 'exclude')
+            ->where(function ($query) use ($academicSessionId) {
+                $query->whereNull('academic_session_id');
+                if ($academicSessionId) $query->orWhere('academic_session_id', $academicSessionId);
+            })
+            ->where(function ($query) use ($termId) {
+                $query->whereNull('term_id');
+                if ($termId) $query->orWhere('term_id', $termId);
+            })
+            ->pluck('subject_id')
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values();
+
+        if ($excludedIds->isEmpty()) {
+            return collect();
+        }
+
+        $subjects = Subject::query()
+            ->where('school_id', (int) $studentModel->school_id)
+            ->whereNull('archived_at')
+            ->whereIn('id', $excludedIds)
+            ->select('id', 'name', 'subject_id', 'department_id', 'section_id', 'class_id')
+            ->orderBy('name')
+            ->get();
+
+        return $this->formatSubjects($subjects);
+    }
+
+    private function applyStudentOverrides(
+        Collection $subjects,
+        int $schoolId,
+        int $studentId,
+        ?int $academicSessionId = null,
+        ?int $termId = null,
+        ?int $departmentId = null
+    ): Collection {
+        if (! Schema::hasTable('student_subject_overrides')) {
+            return $subjects;
+        }
+
+        $overrides = DB::table('student_subject_overrides')
+            ->where('school_id', $schoolId)
+            ->where('student_id', $studentId)
+            ->where(function ($query) use ($academicSessionId) {
+                $query->whereNull('academic_session_id');
+                if ($academicSessionId) $query->orWhere('academic_session_id', $academicSessionId);
+            })
+            ->where(function ($query) use ($termId) {
+                $query->whereNull('term_id');
+                if ($termId) $query->orWhere('term_id', $termId);
+            })
+            ->get(['subject_id', 'action']);
+
+        if ($overrides->isEmpty()) {
+            return $subjects;
+        }
+
+        $includeIds = $overrides->where('action', 'include')->pluck('subject_id')->map(fn ($id) => (int) $id)->unique();
+        $excludeIds = $overrides->where('action', 'exclude')->pluck('subject_id')->map(fn ($id) => (int) $id)->unique();
+
+        $merged = $subjects->reject(fn ($s) => $excludeIds->contains((int) $s->id))->values();
+
+        $missingIncludes = $includeIds
+            ->diff($excludeIds)
+            ->diff($merged->pluck('id')->map(fn ($id) => (int) $id));
+
+        if ($missingIncludes->isNotEmpty()) {
+            $extra = Subject::query()
+                ->where('school_id', $schoolId)
+                ->whereNull('archived_at')
+                ->whereIn('id', $missingIncludes)
+                ->select('id', 'name', 'subject_id', 'department_id', 'section_id', 'class_id')
+                ->get();
+
+            $merged = $this->formatSubjects(
+                $this->preferGeneralSubjects($merged->concat($extra), $departmentId)
+            );
+        }
+
+        return $merged;
     }
 
     public function subjectsForOfferingScope(

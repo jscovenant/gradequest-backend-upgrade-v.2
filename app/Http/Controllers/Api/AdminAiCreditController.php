@@ -9,12 +9,53 @@ use Illuminate\Http\Request;
 
 class AdminAiCreditController extends Controller
 {
+    private function isAuthorizedStaff(?\App\Models\User $user): bool
+    {
+        if (! $user) {
+            return false;
+        }
+
+        $rawRole = strtolower(str_replace([' ', '-'], '_', trim((string) ($user->role ?? ''))));
+        $normRole = \App\Models\User::normalizeRole($user->role);
+
+        $allowedRoles = [
+            'admin', 'owner', 'proprietor', 'school_owner', 'school_admin',
+            'principal', 'headteacher', 'head_teacher', 'headmaster', 'headmistress',
+            'operator', 'school_operator', 'registrar', 'secretary', 'admin_officer',
+            'teacher', 'class_teacher', 'subject_teacher', 'staff',
+            'bursar', 'accountant',
+            'super_admin', 'superadmin', 'platform_staff'
+        ];
+
+        return in_array($rawRole, $allowedRoles, true)
+            || in_array($normRole, ['proprietor', 'principal', 'operator', 'teacher', 'class_teacher', 'subject_teacher', 'bursar', 'super_admin'], true);
+    }
+
+    private function isAdministratorRole(?\App\Models\User $user): bool
+    {
+        if (! $user) {
+            return false;
+        }
+
+        $rawRole = strtolower(str_replace([' ', '-'], '_', trim((string) ($user->role ?? ''))));
+        $normRole = \App\Models\User::normalizeRole($user->role);
+
+        // Operator and bursar cannot manage AI credit allocations or view ledger
+        $adminRoles = [
+            'admin', 'owner', 'proprietor', 'school_owner', 'school_admin',
+            'principal', 'headteacher', 'head_teacher', 'headmaster', 'headmistress',
+            'super_admin', 'superadmin', 'platform_staff'
+        ];
+
+        return in_array($rawRole, $adminRoles, true)
+            || in_array($normRole, ['proprietor', 'principal', 'super_admin'], true);
+    }
+
     public function summary(Request $request, SubscriptionAiCreditService $service): JsonResponse
     {
         $auth = $request->user();
-        $role = strtolower((string) ($auth->role ?? ''));
 
-        if (! in_array($role, ['admin', 'owner', 'proprietor', 'teacher', 'class_teacher', 'subject_teacher', 'principal', 'headteacher', 'head_teacher', 'staff', 'bursar', 'accountant'], true)) {
+        if (! $this->isAuthorizedStaff($auth)) {
             return response()->json(['message' => 'Unauthorized.'], 403);
         }
 
@@ -27,9 +68,8 @@ class AdminAiCreditController extends Controller
     public function staffAllocations(Request $request, SubscriptionAiCreditService $service): JsonResponse
     {
         $auth = $request->user();
-        $role = strtolower((string) ($auth->role ?? ''));
 
-        if (! in_array($role, ['admin', 'owner', 'proprietor', 'principal', 'headteacher', 'head_teacher'], true)) {
+        if (! $this->isAdministratorRole($auth)) {
             return response()->json(['message' => 'Unauthorized. Only school administrators can manage AI credit allocations.'], 403);
         }
 
@@ -42,9 +82,8 @@ class AdminAiCreditController extends Controller
     public function allocateStaff(Request $request, SubscriptionAiCreditService $service): JsonResponse
     {
         $auth = $request->user();
-        $role = strtolower((string) ($auth->role ?? ''));
 
-        if (! in_array($role, ['admin', 'owner', 'proprietor', 'principal', 'headteacher', 'head_teacher'], true)) {
+        if (! $this->isAdministratorRole($auth)) {
             return response()->json(['message' => 'Unauthorized. Only school administrators can allocate AI credits.'], 403);
         }
 
@@ -74,9 +113,8 @@ class AdminAiCreditController extends Controller
     public function bulkAllocateStaff(Request $request, SubscriptionAiCreditService $service): JsonResponse
     {
         $auth = $request->user();
-        $role = strtolower((string) ($auth->role ?? ''));
 
-        if (! in_array($role, ['admin', 'owner', 'proprietor', 'principal', 'headteacher', 'head_teacher'], true)) {
+        if (! $this->isAdministratorRole($auth)) {
             return response()->json(['message' => 'Unauthorized. Only school administrators can allocate AI credits.'], 403);
         }
 
@@ -105,9 +143,8 @@ class AdminAiCreditController extends Controller
     public function revokeStaff(Request $request, int $userId, SubscriptionAiCreditService $service): JsonResponse
     {
         $auth = $request->user();
-        $role = strtolower((string) ($auth->role ?? ''));
 
-        if (! in_array($role, ['admin', 'owner', 'proprietor', 'principal', 'headteacher', 'head_teacher'], true)) {
+        if (! $this->isAdministratorRole($auth)) {
             return response()->json(['message' => 'Unauthorized. Only school administrators can revoke AI credit allocations.'], 403);
         }
 
@@ -116,6 +153,26 @@ class AdminAiCreditController extends Controller
 
         return response()->json([
             'message' => 'Staff AI credit allocation removed successfully.',
+        ]);
+    }
+
+    public function transactions(Request $request): JsonResponse
+    {
+        $auth = $request->user();
+
+        if (! $this->isAdministratorRole($auth)) {
+            return response()->json(['message' => 'Unauthorized. Only school proprietors can view AI credit transaction records.'], 403);
+        }
+
+        $schoolId = (int) ($auth->school_id ?? 0);
+        $transactions = \App\Models\AiCreditTransaction::query()
+            ->where('school_id', $schoolId)
+            ->latest('id')
+            ->limit(50)
+            ->get();
+
+        return response()->json([
+            'data' => $transactions,
         ]);
     }
 }

@@ -3,6 +3,10 @@
 namespace App\Http\Controllers\Backend;
 
 use App\Http\Controllers\Controller;
+use App\Models\ResultTemplateSetting;
+use App\Models\SchoolSetting;
+use App\Models\User;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -162,7 +166,12 @@ class ParentDashboardController extends Controller
         $balanceMap = DB::table('student_fees')
             ->whereIn('student_id', $childIds)
             ->groupBy('student_id')
-            ->selectRaw("student_id, COALESCE(SUM(balance),0) as balance")
+            ->selectRaw("
+                student_id,
+                COALESCE(SUM(total_amount),0) as total_fees,
+                COALESCE(SUM(amount_paid),0) as total_paid,
+                COALESCE(SUM(balance),0) as balance
+            ")
             ->get()
             ->keyBy('student_id');
 
@@ -174,7 +183,7 @@ class ParentDashboardController extends Controller
             ->get()
             ->keyBy('user_id');
 
-        $childrenOut = $children->map(function ($c) use ($attendance30, $balanceMap, $resultsMap) {
+        $childrenOut = $children->map(function ($c) use ($attendance30, $balanceMap, $resultsMap, $schoolId) {
             $sid = (int)$c->id;
 
             $att = $attendance30->get($sid);
@@ -187,8 +196,11 @@ class ParentDashboardController extends Controller
             $effectivePresent = $p + $l; // treat late as present
             $rate = $total > 0 ? round(($effectivePresent / $total) * 100, 1) : 0;
 
-            $bal = (float)($balanceMap->get($sid)->balance ?? 0);
-            $rc  = (int)($resultsMap->get($sid)->results_count ?? 0);
+            $feeInfo   = $balanceMap->get($sid);
+            $bal       = (float)($feeInfo->balance ?? 0);
+            $feeBilled = (float)($feeInfo->total_fees ?? $bal);
+            $feePaid   = (float)($feeInfo->total_paid ?? 0);
+            $rc        = (int)($resultsMap->get($sid)->results_count ?? 0);
 
             $photo = $c->photo;
             $photoUrl = $photo
@@ -202,8 +214,11 @@ class ParentDashboardController extends Controller
                 'photo' => $photoUrl,
                 'class' => $c->class_name,
                 'attendance_rate_30d' => $rate,
+                'fee_billed' => $feeBilled,
+                'fee_paid' => $feePaid,
                 'fee_balance' => $bal,
                 'results_count' => $rc,
+                'school_id' => $schoolId,
             ];
         })->values();
 
@@ -222,6 +237,8 @@ class ParentDashboardController extends Controller
             ->limit(8)
             ->get(['id', 'type', 'data', 'read_at', 'created_at']);
 
+        $schoolName = DB::table('school_settings')->where('id', $schoolId)->value('school_name') ?? 'School';
+
         return response()->json([
             'parent' => [
                 'id' => $parentId,
@@ -229,12 +246,18 @@ class ParentDashboardController extends Controller
                 'email' => $parent->email,
                 'phone' => $parent->phone ?? null,
             ],
+            'school' => [
+                'id' => (int) $schoolId,
+                'name' => $schoolName,
+                'code' => (string) $schoolId,
+            ],
             'stats' => [
                 'children' => count($childIds),
                 'total_fees' => (float)($feeAgg->total_fees ?? 0),
                 'total_paid' => (float)($feeAgg->total_paid ?? 0),
                 'total_balance' => (float)($feeAgg->total_balance ?? 0),
                 'unread_notifications' => (int)$unreadCount,
+                'online_payment_enabled' => (bool) (DB::table('school_settings')->where('id', $parent->school_id)->value('online_payment_enabled') ?? true),
             ],
             'selected_child_id' => $selectedChildId,
             'children' => $childrenOut,
@@ -692,8 +715,8 @@ class ParentDashboardController extends Controller
             return response()->json(['message' => 'Unauthorized'], 403);
         }
 
-        $schoolId = (int) $parent->school_id;
         $parentId = (int) $parent->id;
+        $schoolId = (int) ($parent->school_id ?: DB::table('parent_students')->where('parent_id', $parentId)->value('school_id'));
 
         // Get linked children
         $children = DB::table('parent_students as ps')
@@ -760,13 +783,18 @@ class ParentDashboardController extends Controller
                 'sr.id as student_result_id',
                 'sr.batch_id',
                 'sr.total_score',
-                'sr.average_score',
-                'sr.gpa',
+                'sr.total_average as average_score',
+                'sr.total_grade',
                 'sr.position',
-                'sr.total_students',
+                'sr.class_size as total_students',
                 'sr.class_teacher_comment',
                 'sr.principal_comment',
-                'sr.status as result_status',
+                'sr.general_remark',
+                'sr.meta_json',
+                'sr.no_present',
+                'sr.no_absent',
+                'sr.school_open',
+                'sr.resumption_date',
                 'rb.term',
                 'rb.session',
                 'rb.class_id',
@@ -776,8 +804,49 @@ class ParentDashboardController extends Controller
             ->orderByDesc('rb.term')
             ->get();
 
+        $feePolicyService = app(\App\Services\SchoolFeeAccessPolicyService::class);
+        $billingService = app(\App\Services\SchoolBillingService::class);
+        $billingClearance = $billingService->studentAcademicClearanceStatus($schoolId, $selectedChildId);
+
         // Attach subject breakdown for each result
-        $resultsOut = $v2Results->map(function ($r) use ($schoolId) {
+        $resultsOut = $v2Results->map(function ($r) use ($schoolId, $selectedChildId, $feePolicyService, $billingClearance) {
+            $feeAccess = $feePolicyService->resultAccessStatus($schoolId, $selectedChildId, (string) $r->session, (string) $r->term);
+            $isPlatformCleared = (bool) ($billingClearance['allowed'] ?? true);
+            $isFeeAllowed = (bool) ($feeAccess['allowed'] ?? true);
+
+            if (! $isFeeAllowed || ! $isPlatformCleared) {
+                $msg = ! $isFeeAllowed
+                    ? ($feeAccess['message'] ?? 'Result access is restricted pending school fee clearance.')
+                    : ($billingClearance['explanatory_note'] ?? 'Platform fee clearance is required to view results.');
+
+                return [
+                    'student_result_id' => $r->student_result_id,
+                    'batch_id' => $r->batch_id,
+                    'term' => $r->term,
+                    'session' => $r->session,
+                    'class_id' => $r->class_id,
+                    'class_name' => $r->class_name,
+                    'total_score' => null,
+                    'average_score' => null,
+                    'total_grade' => null,
+                    'position' => null,
+                    'total_students' => $r->total_students,
+                    'class_teacher_comment' => null,
+                    'principal_comment' => null,
+                    'general_remark' => null,
+                    'no_present' => null,
+                    'no_absent' => null,
+                    'school_open' => null,
+                    'resumption_date' => null,
+                    'subjects' => [],
+                    'subjects_count' => 0,
+                    'fee_restricted' => true,
+                    'restriction_reason' => ! $isFeeAllowed ? 'school_fee' : 'platform_fee',
+                    'restriction_message' => $msg,
+                    'fee_access' => $feeAccess,
+                ];
+            }
+
             $subjects = DB::table('subject_results_v2 as sub')
                 ->join('subjects as s', 's.id', '=', 'sub.subject_id')
                 ->where('sub.student_result_id', $r->student_result_id)
@@ -785,17 +854,18 @@ class ParentDashboardController extends Controller
                     'sub.id',
                     'sub.subject_id',
                     's.name as subject_name',
-                    'sub.exam_score',
+                    'sub.exam as exam_score',
                     'sub.ca_total',
-                    'sub.total_score',
+                    'sub.total as total_score',
                     'sub.grade',
                     'sub.remark',
-                    'sub.teacher_comment',
+                    'sub.comment as teacher_comment',
                 ])
                 ->orderBy('s.name')
                 ->get();
 
             return [
+                'student_result_id' => $r->student_result_id,
                 'batch_id' => $r->batch_id,
                 'term' => $r->term,
                 'session' => $r->session,
@@ -803,12 +873,19 @@ class ParentDashboardController extends Controller
                 'class_name' => $r->class_name,
                 'total_score' => (float)$r->total_score,
                 'average_score' => (float)$r->average_score,
+                'total_grade' => $r->total_grade,
                 'position' => $r->position,
                 'total_students' => $r->total_students,
                 'class_teacher_comment' => $r->class_teacher_comment,
                 'principal_comment' => $r->principal_comment,
+                'general_remark' => $r->general_remark,
+                'no_present' => $r->no_present,
+                'no_absent' => $r->no_absent,
+                'school_open' => $r->school_open,
+                'resumption_date' => $r->resumption_date,
                 'subjects' => $subjects,
                 'subjects_count' => $subjects->count(),
+                'fee_restricted' => false,
             ];
         });
 
@@ -832,18 +909,53 @@ class ParentDashboardController extends Controller
             ])
             ->get();
 
-        $legacyOut = $legacyAverages->map(function ($la) use ($selectedChildId, $schoolId) {
-            $legacySubjects = DB::table('first_term_results as ftr')
+        $legacyOut = $legacyAverages->map(function ($la) use ($selectedChildId, $schoolId, $feePolicyService, $billingClearance) {
+            $feeAccess = $feePolicyService->resultAccessStatus($schoolId, $selectedChildId, (string) $la->session, (string) $la->term);
+            $isPlatformCleared = (bool) ($billingClearance['allowed'] ?? true);
+            $isFeeAllowed = (bool) ($feeAccess['allowed'] ?? true);
+
+            if (! $isFeeAllowed || ! $isPlatformCleared) {
+                $msg = ! $isFeeAllowed
+                    ? ($feeAccess['message'] ?? 'Result access is restricted pending school fee clearance.')
+                    : ($billingClearance['explanatory_note'] ?? 'Platform fee clearance is required to view results.');
+
+                return [
+                    'batch_id' => null,
+                    'term' => $la->term,
+                    'session' => $la->session,
+                    'class_id' => $la->class_id,
+                    'class_name' => $la->class_name,
+                    'total_score' => null,
+                    'average_score' => null,
+                    'position' => null,
+                    'total_students' => $la->class_size,
+                    'class_teacher_comment' => null,
+                    'principal_comment' => null,
+                    'subjects' => [],
+                    'subjects_count' => 0,
+                    'fee_restricted' => true,
+                    'restriction_reason' => ! $isFeeAllowed ? 'school_fee' : 'platform_fee',
+                    'restriction_message' => $msg,
+                    'fee_access' => $feeAccess,
+                ];
+            }
+
+            $tableName = match ($la->term) {
+                'Second Term' => 'second_term_results',
+                'Third Term' => 'third_term_results',
+                default => 'first_term_results',
+            };
+
+            $legacySubjects = DB::table("{$tableName} as ftr")
                 ->join('subjects as s', 's.id', '=', 'ftr.subject_id')
-                ->where('ftr.user_id', $selectedChildId)
-                ->where('ftr.term', $la->term)
-                ->where('ftr.session', $la->session)
+                ->where('ftr.average_id', $la->id)
                 ->select([
                     'ftr.id',
+                    'ftr.subject_id',
                     's.name as subject_name',
-                    'ftr.exam',
-                    'ftr.ca',
-                    'ftr.total',
+                    'ftr.exam as exam_score',
+                    'ftr.ca as ca_total',
+                    'ftr.total as total_score',
                     'ftr.grade',
                     'ftr.remark',
                 ])
@@ -863,6 +975,7 @@ class ParentDashboardController extends Controller
                 'principal_comment' => $la->principal_comment,
                 'subjects' => $legacySubjects,
                 'subjects_count' => $legacySubjects->count(),
+                'fee_restricted' => false,
             ];
         });
 
@@ -871,9 +984,546 @@ class ParentDashboardController extends Controller
         })->values();
 
         return response()->json([
+            'school_id' => $schoolId,
             'children' => $children,
             'selected_child' => $selectedChild,
             'results' => $combinedResults,
         ]);
+    }
+
+    /**
+     * Generate & Download Official Student Report Card PDF matching School Template.
+     */
+    public function downloadChildReportCardPdf(Request $request, $studentId)
+    {
+        $parent = $request->user('sanctum') ?: Auth::user();
+        if (!$parent && $request->filled('token')) {
+            $rawToken = urldecode(trim((string) $request->query('token')));
+            $personalAccessToken = \Laravel\Sanctum\PersonalAccessToken::findToken($rawToken);
+            if ($personalAccessToken && $personalAccessToken->tokenable) {
+                $parent = $personalAccessToken->tokenable;
+                Auth::setUser($parent);
+            }
+        }
+
+        if (!$parent) {
+            return response()->json(['message' => 'Unauthorized'], 403);
+        }
+
+        $parentId = (int) $parent->id;
+        $studentId = (int) $studentId;
+
+        // Ensure parent is linked to this student
+        if (strtolower((string) $parent->role) === 'parent') {
+            $isLinked = DB::table('parent_students')
+                ->where('parent_id', $parentId)
+                ->where('student_id', $studentId)
+                ->exists();
+            if (!$isLinked) {
+                return response()->json(['message' => 'You are not authorized to access this student report card.'], 403);
+            }
+        }
+
+        $student = User::with(['level:id,name', 'section:id,name'])->findOrFail($studentId);
+        $schoolId = (int) ($student->school_id ?: $parent->school_id);
+        $school = SchoolSetting::find($schoolId);
+
+        $term = $request->query('term');
+        $session = $request->query('session');
+        $batchId = $request->query('batch_id');
+
+        // Locate published batch or latest published result
+        $batch = null;
+        if ($batchId) {
+            $batch = DB::table('result_batches')
+                ->where('id', $batchId)
+                ->where('school_id', $schoolId)
+                ->where('status', 'published')
+                ->first();
+        } elseif ($term && $session) {
+            $batch = DB::table('result_batches')
+                ->where('school_id', $schoolId)
+                ->where('term', $term)
+                ->where('session', $session)
+                ->where('class_id', $student->level_id)
+                ->where('status', 'published')
+                ->first();
+        } else {
+            // Find most recent published batch for student
+            $srRecent = DB::table('student_results_v2 as sr')
+                ->join('result_batches as rb', 'rb.id', '=', 'sr.batch_id')
+                ->where('sr.user_id', $studentId)
+                ->where('rb.school_id', $schoolId)
+                ->where('rb.status', 'published')
+                ->orderByDesc('rb.session')
+                ->orderByDesc('rb.term')
+                ->first(['sr.batch_id']);
+            if ($srRecent) {
+                $batch = DB::table('result_batches')->where('id', $srRecent->batch_id)->first();
+            }
+        }
+
+        $templateSetting = ResultTemplateSetting::firstOrCreate(
+            ['school_id' => $schoolId],
+            ResultTemplateSetting::defaults($schoolId)
+        )->normalized();
+
+        $photoBase64 = null;
+        if ($student->photo) {
+            $cleanPhoto = ltrim((string) $student->photo, '/');
+            $photoCandidates = [
+                public_path('uploads/users/' . $cleanPhoto),
+                public_path('uploads/students/' . $cleanPhoto),
+                public_path($cleanPhoto),
+                storage_path('app/public/' . $cleanPhoto),
+                storage_path('app/public/uploads/users/' . $cleanPhoto),
+            ];
+            foreach ($photoCandidates as $photoPath) {
+                if (is_file($photoPath) && is_readable($photoPath)) {
+                    $mime = mime_content_type($photoPath) ?: 'image/jpeg';
+                    $photoBase64 = 'data:' . $mime . ';base64,' . base64_encode(file_get_contents($photoPath));
+                    break;
+                }
+            }
+        }
+
+        $logoBase64 = null;
+        if (!empty($school?->logo)) {
+            $cleanLogo = ltrim((string) $school->logo, '/');
+            $logoCandidates = [
+                public_path($cleanLogo),
+                public_path('uploads/logo/' . basename($cleanLogo)),
+                public_path('uploads/schools/' . basename($cleanLogo)),
+                storage_path('app/public/' . $cleanLogo),
+            ];
+            foreach ($logoCandidates as $logoPath) {
+                if (is_file($logoPath) && is_readable($logoPath)) {
+                    $mime = mime_content_type($logoPath) ?: 'image/jpeg';
+                    $logoBase64 = 'data:' . $mime . ';base64,' . base64_encode(file_get_contents($logoPath));
+                    break;
+                }
+            }
+        }
+
+        $sigBase64 = null;
+        if (!empty($school?->principal_signature)) {
+            $cleanSig = ltrim((string) $school->principal_signature, '/');
+            $sigCandidates = [
+                public_path($cleanSig),
+                public_path('uploads/signatures/' . basename($cleanSig)),
+                storage_path('app/public/' . $cleanSig),
+            ];
+            foreach ($sigCandidates as $sigPath) {
+                if (is_file($sigPath) && is_readable($sigPath)) {
+                    $mime = mime_content_type($sigPath) ?: 'image/png';
+                    $sigBase64 = 'data:' . $mime . ';base64,' . base64_encode(file_get_contents($sigPath));
+                    break;
+                }
+            }
+        }
+
+        $stampBase64 = null;
+        if (!empty($school?->stamp)) {
+            $cleanStamp = ltrim((string) $school->stamp, '/');
+            $stampCandidates = [
+                public_path($cleanStamp),
+                public_path('uploads/stamps/' . basename($cleanStamp)),
+                storage_path('app/public/' . $cleanStamp),
+            ];
+            foreach ($stampCandidates as $stampPath) {
+                if (is_file($stampPath) && is_readable($stampPath)) {
+                    $mime = mime_content_type($stampPath) ?: 'image/png';
+                    $stampBase64 = 'data:' . $mime . ';base64,' . base64_encode(file_get_contents($stampPath));
+                    break;
+                }
+            }
+        }
+
+        $repo = new \App\Repositories\ResultRepository();
+        $averageData = [];
+        $subjectsOut = [];
+        $source = 'v2';
+        $resolvedClassId = (int) ($batch?->class_id ?: $student->level_id);
+
+        if ($batch) {
+            $sr = $repo->getV2StudentResult((int) $batch->id, $studentId);
+
+            if ($sr) {
+                $meta = json_decode($sr->meta_json ?? '{}', true) ?: [];
+                $term = (string) $batch->term;
+                $session = (string) $batch->session;
+                $resolvedClassId = (int) ($batch->class_id ?: $student->level_id);
+
+                $avgModel = \App\Models\Average::where([
+                    'user_id' => $studentId,
+                    'school_id' => $schoolId,
+                    'class_id' => $resolvedClassId,
+                    'session' => $session,
+                    'term' => $term,
+                ])->first();
+
+                $averageData = [
+                    'total_score' => (float) ($sr->total_score ?? 0),
+                    'total_average' => $avgModel?->total_average ?: ($sr->total_average ?? '0'),
+                    'total_grade' => $avgModel?->total_grade ?: ($sr->total_grade ?: 'N/A'),
+                    'position' => $avgModel?->position ?: ($sr->position ?: 'N/A'),
+                    'class_size' => $avgModel?->class_size ?: ($sr->class_size ?: 'N/A'),
+                    'class_teacher_comment' => $avgModel?->class_teacher_comment ?: ($sr->class_teacher_comment ?? ''),
+                    'principal_comment' => $avgModel?->principal_comment ?: ($sr->principal_comment ?? ''),
+                    'general_remark' => $avgModel?->general_remark ?: ($sr->general_remark ?? ''),
+                    'no_present' => $avgModel?->no_present ?: ($sr->no_present ?? ($meta['no_present'] ?? ($meta['present'] ?? '0'))),
+                    'no_absent' => $avgModel?->no_absent ?: ($sr->no_absent ?? ($meta['no_absent'] ?? ($meta['absent'] ?? '0'))),
+                    'school_open' => $avgModel?->school_open ?: ($sr->school_open ?? ($meta['school_open'] ?? ($meta['times_open'] ?? '0'))),
+                    'resumption_date' => $avgModel?->resumption_date ?: ($sr->resumption_date ?: ($meta['resumption_date'] ?? null)),
+                ];
+
+                $rawSubjects = $repo->getV2SubjectResults((int) $sr->id);
+                $subjectsOut = array_map(fn ($item) => (array) $item, $rawSubjects);
+            }
+        }
+
+        // If no v2, check legacy averages
+        if (empty($averageData)) {
+            $source = 'legacy';
+            $la = DB::table('averages')
+                ->where('user_id', $studentId)
+                ->where('school_id', $schoolId)
+                ->when($term, fn ($q) => $q->where('term', $term))
+                ->when($session, fn ($q) => $q->where('session', $session))
+                ->orderByDesc('id')
+                ->first();
+
+            if ($la) {
+                $resolvedClassId = (int) ($la->class_id ?: $student->level_id);
+                $averageData = [
+                    'total_score' => 0,
+                    'total_average' => $la->total_average ?? 0,
+                    'total_grade' => $la->total_grade ?: 'N/A',
+                    'position' => $la->position ?: 'N/A',
+                    'class_size' => $la->class_size ?: 'N/A',
+                    'class_teacher_comment' => $la->class_teacher_comment ?? '',
+                    'principal_comment' => $la->principal_comment ?? '',
+                    'general_remark' => $la->general_remark ?? '',
+                    'no_present' => $la->no_present ?? null,
+                    'no_absent' => $la->no_absent ?? null,
+                    'school_open' => $la->school_open ?? null,
+                    'resumption_date' => $la->resumption_date ?? null,
+                ];
+
+                $tableName = match ($la->term) {
+                    'Second Term' => 'second_term_results',
+                    'Third Term' => 'third_term_results',
+                    default => 'first_term_results',
+                };
+
+                $subjectsOut = DB::table("{$tableName} as ftr")
+                    ->join('subjects as s', 's.id', '=', 'ftr.subject_id')
+                    ->where('ftr.average_id', $la->id)
+                    ->select([
+                        'ftr.id',
+                        'ftr.subject_id',
+                        's.name as subject_name',
+                        'ftr.exam',
+                        'ftr.ca',
+                        'ftr.total',
+                        'ftr.firstterm',
+                        'ftr.secondterm',
+                        'ftr.average',
+                        'ftr.grade',
+                        'ftr.remark',
+                    ])
+                    ->get()
+                    ->map(fn ($item) => (array) $item)
+                    ->toArray();
+
+                $term = $la->term;
+                $session = $la->session;
+            }
+        }
+
+        if (empty($averageData)) {
+            return response()->json(['message' => 'No published result found for this student.'], 404);
+        }
+
+        $feeAccess = app(\App\Services\SchoolFeeAccessPolicyService::class)->resultAccessStatus(
+            $schoolId,
+            $studentId,
+            (string) ($session ?? ''),
+            (string) ($term ?? '')
+        );
+        if (! ($feeAccess['allowed'] ?? true)) {
+            return response()->json([
+                'status' => 'fee_access_restricted',
+                'message' => $feeAccess['message'],
+                'fee_access' => $feeAccess,
+            ], 403);
+        }
+
+        $billingClearance = app(\App\Services\SchoolBillingService::class)->studentAcademicClearanceStatus($schoolId, $studentId);
+        if (! ($billingClearance['allowed'] ?? true)) {
+            $totalFeeRequired = (float) ($billingClearance['total_fee_required'] ?? 1000);
+            $explanatoryNote = $billingClearance['explanatory_note'] ?? ('SchoolProfit platform fee of ₦' . number_format($totalFeeRequired, 2) . ' is unpaid.');
+            return response()->json([
+                'status' => 'platform_fee_required',
+                'message' => "Official Report Card PDF is locked. {$explanatoryNote}",
+                'reason' => 'student_outstanding_billing_required',
+                'billing_clearance' => $billingClearance,
+            ], 402);
+        }
+
+        $classObj = \App\Models\StudentClass::with('section')->find($resolvedClassId);
+        $className = $classObj?->name ?? (DB::table('student_classes')->where('id', $student->level_id)->value('name') ?? 'Class');
+        $sectionId = $classObj?->section_id ?: $student->section_id;
+
+        $affectiveDomains = $repo->getAffectiveDomains($studentId, $schoolId);
+        $psychomotorDomains = $repo->getPsychomotorDomains($studentId, $schoolId);
+
+        $displayOptions = array_merge(
+            ResultTemplateSetting::DEFAULT_DISPLAY_OPTIONS,
+            is_array($templateSetting['display_options'] ?? null) ? $templateSetting['display_options'] : []
+        );
+
+        // Resolve section/term report column rules (exact match with ShowResult.tsx)
+        $activeColumns = ResultTemplateSetting::DEFAULT_REPORT_COLUMN_OPTIONS;
+        $rules = is_array($displayOptions['report_column_rules'] ?? null) ? $displayOptions['report_column_rules'] : [];
+        $matchedRules = collect($rules)
+            ->filter(function ($rule) use ($sectionId, $term) {
+                if (!is_array($rule)) {
+                    return false;
+                }
+                $ruleSection = $rule['section_id'] ?? 'all';
+                $sectionMatches = $ruleSection === 'all' || (string) $ruleSection === (string) $sectionId;
+                $ruleTerm = strtolower(trim((string) ($rule['term'] ?? 'all')));
+                $termMatches = $ruleTerm === 'all' || $ruleTerm === strtolower(trim((string) $term));
+                return $sectionMatches && $termMatches;
+            })
+            ->sortBy(function ($rule) {
+                $sectionScore = (($rule['section_id'] ?? 'all') === 'all') ? 0 : 2;
+                $termScore = strtolower(trim((string) ($rule['term'] ?? 'all'))) === 'all' ? 0 : 1;
+                return $sectionScore + $termScore;
+            });
+
+        foreach ($matchedRules as $rule) {
+            if (is_array($rule['columns'] ?? null)) {
+                $activeColumns = array_merge($activeColumns, $rule['columns']);
+            }
+        }
+
+        // Parse CA scores for each subject (matching ShowResult.tsx::parseCA)
+        $parseCA = function ($raw): array {
+            if ($raw === null || $raw === '') {
+                return [];
+            }
+            if (is_array($raw)) {
+                return array_map(fn ($x) => (float) ($x ?? 0), array_values($raw));
+            }
+            if (is_string($raw)) {
+                $decoded = json_decode($raw, true);
+                if (is_array($decoded)) {
+                    return array_map(fn ($x) => (float) ($x ?? 0), array_values($decoded));
+                }
+            }
+            return is_numeric($raw) ? [(float) $raw] : [];
+        };
+
+        $maxCaColumns = 0;
+        foreach ($subjectsOut as &$subRow) {
+            $caArr = $parseCA($subRow['ca'] ?? ($subRow['ca_total'] ?? null));
+            if (empty($caArr) && isset($subRow['ca_total']) && is_numeric($subRow['ca_total'])) {
+                $caArr = [(float) $subRow['ca_total']];
+            }
+            $subRow['ca_array'] = $caArr;
+            if (count($caArr) > $maxCaColumns) {
+                $maxCaColumns = count($caArr);
+            }
+            $isAbsentSub = ($subRow['grade'] ?? '') === 'ABS' || strtolower((string)($subRow['remark'] ?? '')) === 'absent';
+            $subRow['exam_val'] = $isAbsentSub ? 'ABS' : ($subRow['exam'] ?? ($subRow['exam_score'] ?? ''));
+            $subRow['total_val'] = ($isAbsentSub && empty($subRow['total'])) ? 'ABS' : ($subRow['total'] ?? ($subRow['total_score'] ?? ''));
+        }
+        unset($subRow);
+
+        if ($maxCaColumns === 0) {
+            $maxCaColumns = 1;
+        }
+        $caColumnValue = (int) round(40 / $maxCaColumns);
+
+        // Compute Subject Performance & Result Analytics (matching ShowResult.tsx lines 622-639)
+        $performanceColors = ['#2563eb', '#16a34a', '#f59e0b', '#dc2626', '#7c3aed', '#0891b2'];
+        $analyticColors = ['#0f766e', '#9333ea', '#ea580c', '#0284c7', '#be123c', '#4f46e5'];
+
+        $performanceRows = collect($subjectsOut)
+            ->map(function ($s) {
+                $tot = max(0, min(100, (float) ($s['total_val'] ?? 0)));
+                $grade = strtoupper(trim((string) ($s['grade'] ?? 'N/A')));
+                return [
+                    'name' => $s['subject_name'] ?? 'Subject',
+                    'total' => round($tot),
+                    'grade' => $grade !== '' ? $grade : 'N/A',
+                ];
+            })
+            ->sortByDesc('total')
+            ->values()
+            ->all();
+
+        $topPerformanceRows = array_slice($performanceRows, 0, 6);
+        foreach ($topPerformanceRows as $idx => &$pRow) {
+            $pRow['color'] = $performanceColors[$idx % count($performanceColors)];
+        }
+        unset($pRow);
+
+        $gradeCounts = [];
+        foreach ($performanceRows as $pRow) {
+            $g = $pRow['grade'];
+            if ($g !== 'N/A' && $g !== '-') {
+                $letter = substr($g, 0, 1);
+                $gradeCounts[$letter] = ($gradeCounts[$letter] ?? 0) + 1;
+            }
+        }
+        ksort($gradeCounts);
+
+        $totalSubjectsCount = max(count($performanceRows), 1);
+        $analyticsRows = [];
+        $aIdx = 0;
+        foreach ($gradeCounts as $gradeLetter => $cnt) {
+            $analyticsRows[] = [
+                'label' => "{$gradeLetter} grades",
+                'value' => (string) $cnt,
+                'percent' => (int) round(($cnt / $totalSubjectsCount) * 100),
+                'color' => $analyticColors[$aIdx % count($analyticColors)],
+            ];
+            $aIdx++;
+        }
+
+        $presentNum = (float) ($averageData['no_present'] ?? 0);
+        $openNum = (float) ($averageData['school_open'] ?? 0);
+        $attendancePercent = $openNum > 0 ? (int) round(($presentNum / $openNum) * 100) : 0;
+        if (!empty($displayOptions['show_attendance'])) {
+            $analyticsRows[] = [
+                'label' => 'Attendance',
+                'value' => "{$attendancePercent}%",
+                'percent' => max(0, min(100, $attendancePercent)),
+                'color' => $analyticColors[$aIdx % count($analyticColors)],
+            ];
+        }
+
+        // Color helpers for DomPDF compatibility
+        $primaryColor = $templateSetting['primary_color'] ?: ($school?->primary_color ?: '#0d47a1');
+        $secondaryColor = $templateSetting['secondary_color'] ?: ($school?->secondary_color ?: '#ffc107');
+        $backgroundColor = $templateSetting['background_color'] ?: ($school?->background_color ?: '#ffffff');
+
+        $mixHexWithWhite = function (string $color, int $whitePercent = 82): string {
+            $hex = ltrim(trim($color), '#');
+            if (strlen($hex) !== 6) {
+                return '#f8fafc';
+            }
+            $ratio = max(0, min(100, $whitePercent)) / 100;
+            $r = (int) round(hexdec(substr($hex, 0, 2)) * (1 - $ratio) + 255 * $ratio);
+            $g = (int) round(hexdec(substr($hex, 2, 2)) * (1 - $ratio) + 255 * $ratio);
+            $b = (int) round(hexdec(substr($hex, 4, 2)) * (1 - $ratio) + 255 * $ratio);
+            return sprintf('#%02x%02x%02x', $r, $g, $b);
+        };
+
+        $getTextColor = function (string $bg): string {
+            $hex = ltrim(trim($bg), '#');
+            if (strlen($hex) !== 6) {
+                return '#ffffff';
+            }
+            $r = hexdec(substr($hex, 0, 2));
+            $g = hexdec(substr($hex, 2, 2));
+            $b = hexdec(substr($hex, 4, 2));
+            $yiq = ($r * 299 + $g * 587 + $b * 114) / 1000;
+            return $yiq >= 140 ? '#111827' : '#ffffff';
+        };
+
+        $headerTextColor = $getTextColor($primaryColor);
+        $secondaryTintBg = $mixHexWithWhite($secondaryColor, 82);
+        $primarySoftBorder = $mixHexWithWhite($primaryColor, 45);
+
+        // Generate Verification QR Code SVG base64
+        $qrCodeBase64 = null;
+        if (!empty($displayOptions['show_qr_code'])) {
+            try {
+                $qrPayload = json_encode([
+                    'studentId' => $student->id,
+                    'reg_no' => $student->reg_no,
+                    'term' => (string) $term,
+                    'session' => (string) $session,
+                ]);
+                $verifyUrl = url('/verify-result') . '?data=' . urlencode((string) $qrPayload)
+                    . '&reg_no=' . urlencode((string) $student->reg_no)
+                    . '&term=' . urlencode((string) $term)
+                    . '&session=' . urlencode((string) $session);
+                $svg = \SimpleSoftwareIO\QrCode\Facades\QrCode::format('svg')->size(90)->margin(1)->generate($verifyUrl);
+                $qrCodeBase64 = 'data:image/svg+xml;base64,' . base64_encode((string) $svg);
+            } catch (\Throwable $e) {
+                $defaultQr = public_path('media/result/default-qrcode.svg');
+                if (file_exists($defaultQr)) {
+                    $qrCodeBase64 = 'data:image/svg+xml;base64,' . base64_encode(file_get_contents($defaultQr));
+                }
+            }
+        }
+
+        $payload = [
+            'source' => $source,
+            'school_info' => [
+                'name' => $school?->school_name ?? 'GradeQuest School',
+                'address' => $school?->address ?? '',
+                'phone' => $school?->phone ?? '',
+                'email' => $school?->email ?? '',
+                'motto' => $school?->motto ?? '',
+                'logo' => $logoBase64,
+                'principal_signature' => $sigBase64,
+                'stamp' => $stampBase64,
+            ],
+            'template_key' => $templateSetting['template_key'] ?? 'classic_academic',
+            'primary_color' => $primaryColor,
+            'secondary_color' => $secondaryColor,
+            'background_color' => $backgroundColor,
+            'header_text_color' => $headerTextColor,
+            'secondary_tint_bg' => $secondaryTintBg,
+            'primary_soft_border' => $primarySoftBorder,
+            'font_family' => $templateSetting['font_family'] ?? 'Arial',
+            'display_options' => $displayOptions,
+            'active_columns' => $activeColumns,
+            'user' => [
+                'firstname' => $student->firstname,
+                'surname' => $student->surname,
+                'third_name' => $student->third_name ?? '',
+                'reg_no' => $student->reg_no,
+                'sex' => $student->sex ?? 'N/A',
+                'dob' => $student->dob ?? 'N/A',
+            ],
+            'user_photo_base64' => $photoBase64,
+            'class_name' => $className,
+            'term' => $term,
+            'session' => $session,
+            'average' => $averageData,
+            'term_result' => $subjectsOut,
+            'max_ca_columns' => $maxCaColumns,
+            'ca_column_value' => $caColumnValue,
+            'top_performance_rows' => $topPerformanceRows,
+            'analytics_rows' => $analyticsRows,
+            'affective_domains' => $affectiveDomains,
+            'psychomotor_domains' => $psychomotorDomains,
+            'qr_code_base64' => $qrCodeBase64,
+        ];
+
+        $cleanName = preg_replace('/[^A-Za-z0-9_-]/', '_', "{$student->firstname}_{$student->surname}");
+        $cleanTerm = preg_replace('/[^A-Za-z0-9_-]/', '_', (string)$term);
+        $cleanSession = preg_replace('/[^A-Za-z0-9_-]/', '_', (string)$session);
+        $filename = "ReportCard_{$cleanName}_{$cleanTerm}_{$cleanSession}.pdf";
+
+        $pdf = app('dompdf.wrapper');
+        $dompdfOptions = $pdf->getDomPDF()->getOptions();
+        $dompdfOptions->setIsRemoteEnabled(true);
+        $dompdfOptions->addAllowedProtocol('data://');
+        $dompdfOptions->addAllowedProtocol('file://');
+        $dompdfOptions->addAllowedProtocol('http://');
+        $dompdfOptions->addAllowedProtocol('https://');
+
+        $pdf->loadView('pdf.student-report-card', $payload)
+            ->setPaper('a4', 'portrait');
+
+        return $pdf->download($filename);
     }
 }

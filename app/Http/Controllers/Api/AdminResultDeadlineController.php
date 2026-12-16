@@ -139,16 +139,25 @@ class AdminResultDeadlineController extends Controller
             $totalStudents = User::where('school_id', $schoolId)
                 ->where('level_id', $batch->class_id)
                 ->whereRaw('LOWER(role) = ?', ['student'])
+                ->activeStudent()
                 ->count();
 
-            $completedStudents = Average::where('school_id', $schoolId)
-                ->where('class_id', $batch->class_id)
-                ->where('session', $batch->session)
-                ->where('term', $batch->term)
-                ->count();
+            $legacyCompletedQuery = Average::query()
+                ->join('users as u', 'u.id', '=', 'averages.user_id')
+                ->where('averages.school_id', $schoolId)
+                ->where('averages.class_id', $batch->class_id)
+                ->where('averages.session', $batch->session)
+                ->where('averages.term', $batch->term);
+            User::applyActiveStudentFilter($legacyCompletedQuery, 'u');
+            $completedStudents = $legacyCompletedQuery->distinct('averages.user_id')->count('averages.user_id');
 
             if ($completedStudents === 0) {
-                $completedStudents = StudentResultV2::where('batch_id', $batch->id)->count();
+                $v2CompletedQuery = StudentResultV2::query()
+                    ->join('users as u', 'u.id', '=', 'student_results_v2.user_id')
+                    ->where('student_results_v2.batch_id', $batch->id);
+                User::applyActiveStudentFilter($v2CompletedQuery, 'u');
+                StudentResultV2::applyTeacherEnteredFilter($v2CompletedQuery, 'student_results_v2');
+                $completedStudents = $v2CompletedQuery->distinct('student_results_v2.user_id')->count('student_results_v2.user_id');
             }
 
             return [
@@ -194,7 +203,7 @@ class AdminResultDeadlineController extends Controller
         }
 
         $data = $request->validate([
-            'submission_deadline' => ['required', 'date', 'after:today']
+            'submission_deadline' => ['nullable', 'date']
         ]);
 
         $batch = ResultBatch::query()
@@ -202,7 +211,9 @@ class AdminResultDeadlineController extends Controller
             ->where('school_id', $user->school_id)
             ->firstOrFail();
 
-        $deadline = Carbon::parse($data['submission_deadline'])->endOfDay();
+        $deadline = !empty($data['submission_deadline'])
+            ? Carbon::parse($data['submission_deadline'])->endOfDay()
+            : null;
 
         $batch->update([
             'submission_deadline' => $deadline,
@@ -219,16 +230,16 @@ class AdminResultDeadlineController extends Controller
                 'term' => $batch->term,
                 'session' => $batch->session,
                 'submission_deadline' => $deadline,
-                'status' => 'pending',
+                'status' => $deadline && $deadline->isPast() ? 'overdue' : 'pending',
             ]
         );
 
         return response()->json([
-            'message' => 'Submission deadline updated successfully.',
+            'message' => $deadline ? 'Submission deadline updated successfully.' : 'Submission deadline removed successfully.',
             'data' => [
                 'batch_id' => $batch->id,
                 'class_id' => $batch->class_id,
-                'submission_deadline' => $deadline->toDateString(),
+                'submission_deadline' => $deadline?->toDateString(),
                 'monitor_id' => $monitor->id,
             ]
         ]);
